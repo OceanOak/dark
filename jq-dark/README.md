@@ -10,7 +10,12 @@ it needs: `math-fns`, `interpreter-perf` and `datetime-parse-with`.
 ## Setup
 
     ./rebuild-store.sh          # this checkout's store, ~1 min; again after any rebuild of dark
+    ./make-release-cli.sh       # a Release CLI, about twice as fast; again after any rebuild
     jq-dark/new-agent.sh alice  # an agent's own worktree (branch agent/alice) and store
+
+`./dark` picks the fastest current CLI: the Release copy, then a ReadyToRun copy of the Debug
+CLI, then the Debug CLI. It runs with tracing off: the dev container turns it on, and every
+run then wrote to the store.
 
 Each checkout has its own store, named in `.store` (default `/home/dark/.jq-dark-home`), on the
 container's own disk: `/home/dark/app` is shared from the host, and parallel runs corrupted a
@@ -18,9 +23,11 @@ store there twice.
 
 ## Status, 2026-11-24
 
-876/884 run tests pass (99.1%); 24 YAML tests are skipped. Left:
-- 4 timeouts on 50,000-element inputs or 100,000-deep recursion: each passes alone in 10-30 s on
-  the Debug build
+879/884 run tests pass (99.4%); 24 YAML tests are skipped. The quick suite takes about 30 s
+and leaves out 13 slow tests; `--all` runs them too, in about 80 s on the Release CLI. Left:
+- a timeout on 100,000-deep recursion through a pipe (`def f: ., (. + 1 | f)`): every pipe level
+  wraps the stream, so a value produced n levels deep passes n wrappers, and the time is
+  quadratic in the depth
 - `path($x.[0])` on a slice: gojq keeps a slice on the path while it shares the input's memory,
   and Dark values have no identity
 - `strptime`'s `%c`: `DateTime.parseWith` reads numeric directives only

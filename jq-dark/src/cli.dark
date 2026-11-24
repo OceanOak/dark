@@ -353,6 +353,9 @@ type RunState =
     halted: Bool
     /// The inputs not read yet: the main loop takes the next one, and so does `input`
     pending: List<Input>
+    /// Whether the inputs are still to be read. With `-n` they are read only when the program
+    /// first asks for one, as jq does: a program that never calls `input` never waits on stdin
+    unread: Bool
     /// The file of the input read last, for input_filename
     file: Stdlib.Option.Option<String> }
 
@@ -387,6 +390,8 @@ let printStream(o: Options, s: Jq.Eval.Stream, state: RunState): RunState =
     let _ = Stdlib.printErrorLine("jq-dark: break")
     { state with exitCode = 5 }
   | Ask(CurrentFile, k) -> printStream(o, k(Jq.Eval.Answer.File(state.file)), state)
+  | Ask(NextInput, _) when state.unread ->
+    printStream(o, s, { state with pending = gatherInputs(o), unread = false })
   | Ask(NextInput, k) ->
     match state.pending with
     // past the last input there is no current file, as in gojq
@@ -532,8 +537,15 @@ let main(args: List<String>): Int64 =
             let paths = Jq.Value.Value.Array(Stdlib.List.map(searchPaths, fun p -> Jq.Value.Value.Text(p)))
             let vars = base.vars |> Stdlib.Dict.set("ARGS", argsValue) |> Stdlib.Dict.set(Jq.Eval.libraryPathsVar, paths)
             let env = { base with vars = vars }
-            let inputs = gatherInputs(o)
-            let start = RunState { exitCode = 0, last = Option.None, halted = false, pending = inputs, file = Option.None }
+            let start =
+              RunState
+                { exitCode = 0
+                  last = Option.None
+                  halted = false
+                  // with -n, read on the first `input` instead
+                  pending = if o.nullInput then [] else gatherInputs(o)
+                  unread = o.nullInput
+                  file = Option.None }
             let final =
               if o.nullInput then printStream(o, Jq.Eval.eval(program, env, Jq.Eval.plain(Jq.Value.Value.Null)), start)
               else runAll(o, program, env, start)

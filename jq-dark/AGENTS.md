@@ -10,15 +10,23 @@ Read `./dark docs for-ai </dev/null` once for Dark's syntax. This file covers th
 
     ./reload Eval                                    # after editing src/eval.dark (seconds)
     echo '{"a":[1,2]}' | ./dark run Jq.Cli.main -c '.a | add'   # run jq
-    ./dark run Jq.Cli.main -n '1 + 1' </dev/null      # no input: give stdin /dev/null
+    ./dark run Jq.Cli.main -n '1 + 1'                # no input
     python3 -I run-tests.py --filter 'strptime'      # tests whose name contains the text
-    python3 -I run-tests.py --jobs 12                # the whole suite, about 2.5 minutes
+    python3 -I run-tests.py --jobs 12                # the suite, about 30 s
+    python3 -I run-tests.py --all --jobs 12          # with the 13 slow tests too, a few minutes
 
-`./reload` with no names reloads every module. A module that fails to load prints why, and
+The quick suite leaves out 13 slow tests (big arrays updated in place, deep recursion: the
+`SLOW` list in `run-tests.py`); run `--all` before you finish if your change could affect
+them. `./reload` with no names reloads every module. A module that fails to load prints why, and
 nothing else changes. `run-tests.py --show 5` prints the first 5 failures in full.
 
-Before you start, run the whole suite once and keep its list of failures: those tests fail
-already, and a fix is done when nothing new fails and your issue's test passes.
+Four tests fail before any change, and nothing else does; there is no need to run the suite
+first to find out. A fix is done when nothing else fails and your issue's test passes.
+
+    ltrim function
+    path function with binding array slicing
+    strftime, strptime functions
+    json input error json with multibyte character in the error line
 
 ## Where things are
 

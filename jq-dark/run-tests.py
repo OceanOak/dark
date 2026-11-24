@@ -6,7 +6,8 @@ with the expected message, and the exit code.
                             [--tests FILE] [--jq COMMAND]
 
 --tests runs another file of cases in the same format; --jq runs another jq, such as a gojq
-binary, so both can be judged the same way.
+binary, so both can be judged the same way. The SLOW tests below are left out unless --all is
+given: together they take more than half the suite's time.
 
 Writes results.json beside this script and prints a summary by outcome.
 """
@@ -33,7 +34,36 @@ EXIT_DEFAULT_ERR = 5
 SKIP_FLAGS = ("--yaml-input", "--yaml-output", "--seq", "--stream-errors")
 
 
-def skip_reason(tc):
+# Tests that take 15 s or more on the Debug build (big arrays and objects updated in place, deep
+# recursion); `--all` runs them too. Known by name, since adding a test renumbers the rest, and
+# where several tests share a name, by a piece of their arguments as well
+SLOW = {
+    "function declaration and recursive call": "100000",
+    "del function against large array with slicing": None,
+    "del function against large array with select": None,
+    "assignment operator against large array": None,
+    "assignment operator against large array with slicing": None,
+    "assignment operator against large array with select": None,
+    "assignment operator against large array with range": None,
+    "assignment operator against large object": None,
+    "assignment operator constructing large array": None,
+    "update-assignment operator against large array": None,
+    "update-assignment operator against large array with select": None,
+    "update-assignment operator against large object": None,
+}
+
+
+def is_slow(tc):
+    name = tc["name"].rsplit(" #", 1)[0]
+    if name not in SLOW:
+        return False
+    marker = SLOW[name]
+    return marker is None or marker in json.dumps(tc.get("args"))
+
+
+def skip_reason(tc, run_all=False):
+    if not run_all and is_slow(tc):
+        return "slow (--all runs it)"
     for a in tc.get("args") or []:
         if a in SKIP_FLAGS or any(a.startswith(f + "=") for f in SKIP_FLAGS if f.startswith("--")):
             return f"flag {a}"
@@ -87,6 +117,7 @@ def main():
     ap.add_argument("--timeout", type=float, default=60)
     ap.add_argument("--tests", default=str(TESTS), help="the file of cases to run")
     ap.add_argument("--jq", default=f"{DARK} run Jq.Cli.main", help="the jq command to test")
+    ap.add_argument("--all", action="store_true", help="also run the SLOW tests")
     opts = ap.parse_args()
     jq = shlex.split(opts.jq)
 
@@ -101,7 +132,7 @@ def main():
     results = {}
     todo = []
     for tc in cases:
-        reason = skip_reason(tc)
+        reason = skip_reason(tc, opts.all)
         if reason:
             results[tc["name"]] = {"outcome": "skip", "reason": reason}
         else:

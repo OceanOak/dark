@@ -1,9 +1,30 @@
 #!/usr/bin/env bash
-# The Debug Dark CLI, pointed at this checkout's own store (see _store-home.sh), so
+# The Dark CLI, pointed at this checkout's own store (see _store-home.sh), so
 # `scripts/dev/build` never wipes it and agents never share one.
 # shellcheck source=SCRIPTDIR/_store-home.sh
 source "$(cd "$(dirname "$0")" && pwd)/_store-home.sh"
+
+# Which CLI, fastest first: $JQ_DARK_CLI if set; the Release copy (make-release-cli.sh) while it
+# is at least as new as the Debug build, about twice as fast; the ReadyToRun copy of the Debug
+# CLI when it is current, which starts in 0.3 s instead of 0.65 s; else the Debug CLI itself
+release=/home/dark/app/backend/Build/out/Cli/jq-release/Cli.dll
+debug=/home/dark/app/backend/Build/out/Cli/Debug/net11.0
+if [ -z "${JQ_DARK_CLI:-}" ] && [ -f "$release" ] &&
+  [ -z "$(find "$debug" -maxdepth 1 -name '*.dll' -newer "$release" -print -quit)" ]; then
+  JQ_DARK_CLI="${release%.dll}"
+fi
+if [ -z "${JQ_DARK_CLI:-}" ]; then
+  if fast=$(cd /home/dark/app && scripts/testing/_fast-cli 2> /dev/null); then
+    JQ_DARK_CLI="/home/dark/app/$fast"
+  else
+    JQ_DARK_CLI=/home/dark/app/backend/Build/out/Cli/Debug/net11.0/Cli
+  fi
+fi
+
 # Dark strips colour escapes from output that goes to a pipe unless CLICOLOR_FORCE is set; jq
 # must write what the program says (-C colours, raw strings), so a jq run always forces it
 if [ "${1:-}" = "run" ]; then export CLICOLOR_FORCE=1; fi
-HOME="$STORE_HOME" exec /home/dark/app/backend/Build/out/Cli/Debug/net11.0/Cli "$@"
+
+# --no-trace: the dev container turns tracing on, which made every jq run write a trace to the
+# store: slower, and a `./reload` during a test run failed with "database is locked"
+HOME="$STORE_HOME" exec "$JQ_DARK_CLI" --no-trace "$@"
