@@ -1,0 +1,927 @@
+// A JSON value as jq sees it, with jq's ordering, equality and text forms.
+// Numbers are kept as gojq keeps them: whole numbers exactly, however large, floats as
+// Float64, and a number read from the input as it was written until something uses it.
+
+/// A number, in gojq's four forms
+type Num =
+  /// A whole number within Int64: gojq's int
+  | Int(Int64)
+  /// A whole number past Int64: gojq's *big.Int
+  | Big(BigInt)
+  | Float(Float64)
+  /// A number from the input, as written (gojq's json.Number). It prints as written;
+  /// anything that computes with it reads it first (`normalize`)
+  | Raw(String)
+
+
+type Value =
+  | Null
+  | Boolean(Bool)
+  | Number(Num)
+  | Text(String)
+  | Array(List<Value>)
+  | Object(Dict<String, Value>)
+
+
+/// jq's name for the kind of <param v>, as `type` returns it
+let typeName(v: Value): String =
+  match v with
+  | Null -> "null"
+  | Boolean(_) -> "boolean"
+  | Number(_) -> "number"
+  | Text(_) -> "string"
+  | Array(_) -> "array"
+  | Object(_) -> "object"
+
+
+/// False for null and false, true for everything else
+let truthy(v: Value): Bool =
+  match v with
+  | Null -> false
+  | Boolean(b) -> b
+  | _ -> true
+
+
+// ---------------------------------------------------------------------------
+// Ordering: null < false < true < numbers < strings < arrays < objects
+
+let rank(v: Value): Int64 =
+  match v with
+  | Null -> 0
+  | Boolean(false) -> 1
+  | Boolean(true) -> 2
+  | Number(_) -> 3
+  | Text(_) -> 4
+  | Array(_) -> 5
+  | Object(_) -> 6
+
+
+// ---------------------------------------------------------------------------
+// Numbers
+
+let int(i: Int64): Value = Value.Number(Num.Int(i))
+
+let float(f: Float64): Value = Value.Number(Num.Float(f))
+
+
+/// A whole number, as an Int where it fits
+let ofBig(b: BigInt): Num =
+  match Stdlib.BigInt.toInt64(b) with
+  | Some(i) -> Num.Int(i)
+  | None -> Num.Big(b)
+
+
+let infinity(negative: Bool): Float64 = if negative then -1.0 / 0.0 else 1.0 / 0.0
+
+
+/// gojq's parseNumber: an Int if the text is one within Int64, a Float if it has a point
+/// or exponent, a Big for a longer whole number, and an infinity past all of those
+let parseNumberText(text: String): Num =
+  match Stdlib.Int64.parse(text) with
+  | Ok(i) -> Num.Int(i)
+  | Error(_) ->
+    let negative = Stdlib.String.startsWith(text, "-")
+    let floaty =
+      Stdlib.String.contains(text, ".") || Stdlib.String.contains(text, "e") || Stdlib.String.contains(text, "E")
+    if floaty then
+      match Stdlib.Float64.parse(text) with
+      | Ok(f) -> Num.Float(f)
+      | Error(_) -> Num.Float(infinity(negative))
+    else
+      match Stdlib.BigInt.parse(text) with
+      | Ok(b) -> ofBig(b)
+      | Error(_) -> Num.Float(infinity(negative))
+
+
+/// A number ready to compute with: a Raw one read, a Big one an Int where it fits
+let normalize(n: Num): Num =
+  match n with
+  | Raw(text) -> parseNumberText(text)
+  | Big(b) -> ofBig(b)
+  | _ -> n
+
+
+/// The Float64 nearest <param n>; past the Float64 range, an infinity
+let toFloat(n: Num): Float64 =
+  match n with
+  | Int(i) -> Stdlib.Int64.toFloat64(i)
+  | Float(f) -> f
+  | Big(b) ->
+    match Stdlib.BigInt.checkedToFloat64(b) with
+    | Ok(f) -> f
+    | Error(_) -> infinity(b < 0z)
+  | Raw(_) -> toFloat(normalize(n))
+
+
+/// <param n> exactly, for a whole number; None for a Float
+let toBig(n: Num): Stdlib.Option.Option<BigInt> =
+  match normalize(n) with
+  | Int(i) -> Option.Some(Stdlib.BigInt.fromInt64(i))
+  | Big(b) -> Option.Some(b)
+  | _ -> Option.None
+
+
+val minInt: Int64 = -9223372036854775807 - 1
+
+val maxInt: Int64 = 9223372036854775807
+
+
+/// gojq's ToInt: a Float truncated toward zero, anything past Int64 clamped to it, NaN the
+/// smallest
+let toInt(n: Num): Int64 =
+  match normalize(n) with
+  | Int(i) -> i
+  | Big(b) -> if b > 0z then maxInt else minInt
+  | Float(f) -> floatToInt(f)
+  | Raw(_) -> 0
+
+
+let floatToInt(f: Float64): Int64 =
+  if Stdlib.Float64.isNaN(f) then minInt
+  else if f >= 9223372036854775808.0 then maxInt
+  else if f < -9223372036854775808.0 then minInt
+  else Stdlib.Float64.truncate(f)
+
+
+/// -1, 0 or 1; whole numbers compare exactly, and a Float with anything as a Float
+let compareNums(a: Num, b: Num): Int64 =
+  match (a, b) with
+  // the common case, without going through BigInt
+  | (Int(x), Int(y)) -> if x < y then -1 else if x > y then 1 else 0
+  | (Float(x), Float(y)) -> compareNumbers(x, y)
+  | _ ->
+    match (toBig(a), toBig(b)) with
+    | (Some(x), Some(y)) -> if x < y then -1 else if x > y then 1 else 0
+    | _ -> compareNumbers(toFloat(a), toFloat(b))
+
+
+let compareNumbers(a: Float64, b: Float64): Int64 =
+  // gojq's compareFloat: NaN is below everything, another NaN included, so nan < nan and
+  // nan != nan
+  if a < b || Stdlib.Float64.isNaN(a) then -1
+  else if a == b then 0
+  else 1
+
+
+let compareStrings(a: String, b: String): Int64 =
+  if a < b then -1 else if a > b then 1 else 0
+
+
+/// -1, 0 or 1 as <param a> sorts before, with, or after <param b>
+let compare(a: Value, b: Value): Int64 =
+  let ra = rank(a)
+  let rb = rank(b)
+  if ra != rb then
+    (if ra < rb then -1 else 1)
+  else
+    match (a, b) with
+    | (Number(x), Number(y)) -> compareNums(x, y)
+    | (Text(x), Text(y)) -> compareStrings(x, y)
+    | (Array(xs), Array(ys)) -> compareLists(xs, ys)
+    | (Object(x), Object(y)) ->
+      let keysOrder = compareKeys(Stdlib.Dict.keys(x), Stdlib.Dict.keys(y))
+      if keysOrder != 0 then keysOrder
+      else compareLists(Stdlib.Dict.values(x), Stdlib.Dict.values(y))
+    | _ -> 0
+
+
+/// Two objects' sorted key lists, as jq orders them: element by element, shorter first
+let compareKeys(xs: List<String>, ys: List<String>): Int64 =
+  match (xs, ys) with
+  | ([], []) -> 0
+  | ([], _) -> -1
+  | (_, []) -> 1
+  | ([x, ...xrest], [y, ...yrest]) ->
+    if x < y then -1 else if x > y then 1 else compareKeys(xrest, yrest)
+
+
+let compareLists(xs: List<Value>, ys: List<Value>): Int64 =
+  match (xs, ys) with
+  | ([], []) -> 0
+  | ([], _) -> -1
+  | (_, []) -> 1
+  | ([x, ...xrest], [y, ...yrest]) ->
+    let c = compare(x, y)
+    if c != 0 then c else compareLists(xrest, yrest)
+
+
+let equal(a: Value, b: Value): Bool = compare(a, b) == 0
+
+
+let ordering(a: Value, b: Value): Stdlib.Ordering =
+  let c = compare(a, b)
+  if c < 0 then Stdlib.Ordering.Less
+  else if c > 0 then Stdlib.Ordering.Greater
+  else Stdlib.Ordering.Equal
+
+
+/// Sorts stably by jq's ordering
+let sort(xs: List<Value>): List<Value> =
+  Stdlib.List.sortWith(xs, fun (a, b) -> ordering(a, b))
+
+
+// ---------------------------------------------------------------------------
+// Text forms
+
+let pad2(n: Int64): String =
+  Stdlib.String.padStart(Stdlib.display(n), '0', 2)
+
+
+/// A number as gojq writes it
+let numText(n: Num): String =
+  match n with
+  | Int(i) -> Stdlib.display(i)
+  | Big(b) -> Stdlib.display(b)
+  | Float(f) -> numberText(f)
+  | Raw(text) -> text
+
+
+/// A Float64 as gojq writes it: plain digits from 1e-6 to 1e21, an exponent outside
+/// that, null for NaN, and the largest finite value for the infinities
+let numberText(raw: Float64): String =
+  if Stdlib.Float64.isNaN(raw) then
+    "null"
+  else
+    let maxFloat = 1.7976931348623157e308
+    let f = if raw > maxFloat then maxFloat else if raw < 0.0 - maxFloat then 0.0 - maxFloat else raw
+    let (negative, digits, exponent) = Stdlib.AltJson.Format.shortestDigits(f)
+    let sign = if negative then "-" else ""
+    let magnitude = Stdlib.abs(f)
+    if digits == "" then
+      sign + "0"
+    else if magnitude < 0.000001 || magnitude >= 1e21 then
+      let rest =
+        if Stdlib.String.length(digits) == 1 then "" else "." + Stdlib.String.dropFirst(digits, 1)
+      let expText =
+        if exponent < 0 then
+          // Go writes e-07; gojq trims the zero
+          "e-" + Stdlib.display(0 - exponent)
+        else
+          "e+" + pad2(exponent)
+      sign + Stdlib.String.first(digits, 1) + rest + expText
+    else
+      let point = exponent + 1
+      let width = Stdlib.String.length(digits)
+      if point <= 0 then
+        sign + "0." + Stdlib.String.repeat("0", 0 - point) + digits
+      else if point >= width then
+        sign + digits + Stdlib.String.repeat("0", point - width)
+      else
+        sign + Stdlib.String.first(digits, point) + "." + Stdlib.String.dropFirst(digits, point)
+
+
+let hexDigit(n: Int64): String =
+  Stdlib.String.slice("0123456789abcdef", n, n + 1) |> Stdlib.Result.withDefault("0")
+
+
+/// Whether <param c> ends a line. Dark's Chars are grapheme clusters, so \r\n is one Char
+let isLineBreak(c: Char): Bool =
+  c == '\n' || c == '\r' || Stdlib.String.fromChar(c) == "\r\n"
+
+
+/// One character of a JSON string, escaped as gojq escapes it
+let escapeChar(c: Char): String =
+  match Stdlib.Char.toCodepoint(c) with
+  | Some(cp) ->
+    let code = Stdlib.UInt32.toInt64(cp)
+    if code == 34 then "\\\""
+    else if code == 92 then "\\\\"
+    else if code >= 32 && code <= 126 then Stdlib.String.fromChar(c)
+    else if code == 8 then "\\b"
+    else if code == 12 then "\\f"
+    else if code == 10 then "\\n"
+    else if code == 13 then "\\r"
+    else if code == 9 then "\\t"
+    else if code < 128 then "\\u00" + hexDigit(code / 16) + hexDigit(code % 16)
+    else Stdlib.String.fromChar(c)
+  | None ->
+    // a cluster of several codepoints; the only one holding a control character is \r\n
+    if Stdlib.String.fromChar(c) == "\r\n" then "\\r\\n" else Stdlib.String.fromChar(c)
+
+
+/// <param s> quoted as Go's %q does, as gojq quotes a string in some messages: control
+/// characters as \x00 and the like
+let goQuote(s: String): String =
+  let pieces =
+    Stdlib.List.map(Stdlib.String.toList(s), fun c ->
+      match Stdlib.Char.toCodepoint(c) with
+      | Some(cp) ->
+        let code = Stdlib.UInt32.toInt64(cp)
+        if code == 34 then "\\\""
+        else if code == 92 then "\\\\"
+        else if code == 7 then "\\a"
+        else if code == 8 then "\\b"
+        else if code == 12 then "\\f"
+        else if code == 10 then "\\n"
+        else if code == 13 then "\\r"
+        else if code == 9 then "\\t"
+        else if code == 11 then "\\v"
+        else if code < 32 || code == 127 then "\\x" + hexDigit(code / 16) + hexDigit(code % 16)
+        else Stdlib.String.fromChar(c)
+      | None -> escapeChar(c))
+  "\"" + Stdlib.String.join(pieces, "") + "\""
+
+
+let quote(s: String): String =
+  let pieces = Stdlib.List.map(Stdlib.String.toList(s), fun c -> escapeChar(c))
+  "\"" + Stdlib.String.join(pieces, "") + "\""
+
+
+/// Compact JSON, keys sorted, no spaces
+let toJson(v: Value): String =
+  match v with
+  | Null -> "null"
+  | Boolean(true) -> "true"
+  | Boolean(false) -> "false"
+  | Number(n) -> numText(n)
+  | Text(s) -> quote(s)
+  | Array(xs) -> "[" + Stdlib.String.join(Stdlib.List.map(xs, fun x -> toJson(x)), ",") + "]"
+  | Object(d) ->
+    let fields =
+      Stdlib.List.map(Stdlib.Dict.toList(d), fun ((k, x)) -> quote(k) + ":" + toJson(x))
+    "{" + Stdlib.String.join(fields, ",") + "}"
+
+
+/// JSON laid out over lines, nested values indented by <param indent>
+let toPrettyJson(v: Value, indent: String, depth: String): String =
+  let inner = depth + indent
+  match v with
+  | Array([]) -> "[]"
+  | Object(d) when Stdlib.Dict.isEmpty(d) -> "{}"
+  | Array(xs) ->
+    let items = Stdlib.List.map(xs, fun x -> inner + toPrettyJson(x, indent, inner))
+    "[\n" + Stdlib.String.join(items, ",\n") + "\n" + depth + "]"
+  | Object(d) ->
+    let fields =
+      Stdlib.List.map(Stdlib.Dict.toList(d), fun ((k, x)) ->
+        inner + quote(k) + ": " + toPrettyJson(x, indent, inner))
+    "{\n" + Stdlib.String.join(fields, ",\n") + "\n" + depth + "}"
+  | _ -> toJson(v)
+
+
+/// At most 30 bytes of compact JSON, cut at a character, as gojq shows a value in an error
+let preview(v: Value): String =
+  let text = toJson(v)
+  let chars = Stdlib.String.toList(text)
+  if byteLength(chars) <= 30 then
+    text
+  else
+    let trailing =
+      match v with
+      | Text(_) -> " ...\""
+      | Array(_) -> " ...]"
+      | Object(_) -> " ...}"
+      | _ -> " ..."
+    Stdlib.String.fromList(Stdlib.List.take(chars, charsWithin(chars, 30 - Stdlib.String.length(trailing), 0, 0))) + trailing
+
+
+/// {{number (1)}}, as gojq names a value of the wrong type
+let typePreview(v: Value): String =
+  match v with
+  | Null -> "null"
+  | _ -> typeName(v) + " (" + preview(v) + ")"
+
+
+// ---------------------------------------------------------------------------
+// Reading JSON: a stream of values separated by whitespace
+
+type ParseResult =
+  | Parsed(Value, List<Char>)
+  /// The message, and how many characters were left from the one that broke it (0 at the end)
+  | ParseFailed(String, Int64)
+
+
+/// A JSON error: Go's message, and the 1-based offset gojq points at
+type JsonError =
+  { message: String
+    offset: Int64 }
+
+
+let isSpace(c: Char): Bool =
+  c == ' ' || c == '\t' || isLineBreak(c)
+
+
+let skipSpace(cs: List<Char>): List<Char> =
+  match cs with
+  | [c, ...rest] when isSpace(c) -> skipSpace(rest)
+  | _ -> cs
+
+
+/// A character as Go's %q quotes one in an error: 'x', '\n', '\''
+let goQuoteChar(c: Char): String =
+  let s = Stdlib.String.fromChar(c)
+  match s with
+  | "\n" -> "'\\n'"
+  | "\t" -> "'\\t'"
+  | "\r" -> "'\\r'"
+  | "'" -> "'\\''"
+  | "\\" -> "'\\\\'"
+  | _ -> "'" + s + "'"
+
+
+/// "invalid character 'x' <context>", at the character it names
+let badChar(cs: List<Char>, context: String): ParseResult =
+  match cs with
+  | [] -> ParseResult.ParseFailed("unexpected EOF", 0)
+  | [c, ..._] -> ParseResult.ParseFailed("invalid character " + goQuoteChar(c) + " " + context, Stdlib.List.length(cs))
+
+
+/// true, false or null, checked a character at a time as Go reads them
+let readLiteral(cs: List<Char>, word: List<Char>, name: String, v: Value): ParseResult =
+  match (cs, word) with
+  | (_, []) -> ParseResult.Parsed(v, cs)
+  | ([], _) -> ParseResult.ParseFailed("unexpected EOF", 0)
+  | ([c, ...rest], [w, ...more]) ->
+    if c == w then readLiteral(rest, more, name, v)
+    else badChar(cs, "in literal " + name + " (expecting " + goQuoteChar(w) + ")")
+
+
+let isNumberChar(c: Char): Bool =
+  Stdlib.Char.isDigit(c) || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E'
+
+
+let takeNumber(cs: List<Char>, acc: List<Char>): (String * List<Char>) =
+  match cs with
+  | [c, ...rest] when isNumberChar(c) -> takeNumber(rest, [c, ...acc])
+  | _ -> (Stdlib.String.fromList(Stdlib.List.reverse(acc)), cs)
+
+
+/// JSON's number grammar: -? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?
+let validJsonNumber(text: String): Bool =
+  let cs = Stdlib.String.toList(text)
+  let afterSign = match cs with | ['-', ...rest] -> rest | _ -> cs
+  let afterInt =
+    match afterSign with
+    | ['0', ...rest] -> Option.Some(rest)
+    | [c, ...rest] when Stdlib.Char.isDigit(c) -> Option.Some(dropDigits(rest))
+    | _ -> Option.None
+  let afterFraction =
+    match afterInt with
+    | Some(['.', d, ...rest]) when Stdlib.Char.isDigit(d) -> Option.Some(dropDigits(rest))
+    | Some(['.', ...rest]) -> Option.None
+    | other -> other
+  let afterExponent =
+    match afterFraction with
+    | Some([e, ...rest]) when e == 'e' || e == 'E' ->
+      let digits = match rest with | [s, ...more] when s == '+' || s == '-' -> more | _ -> rest
+      match digits with
+      | [d, ...more] when Stdlib.Char.isDigit(d) -> Option.Some(dropDigits(more))
+      | _ -> Option.None
+    | other -> other
+  afterExponent == Option.Some([])
+
+
+let dropDigits(cs: List<Char>): List<Char> =
+  match cs with
+  | [c, ...rest] when Stdlib.Char.isDigit(c) -> dropDigits(rest)
+  | _ -> cs
+
+
+let hexValue(c: Char): Option<Int64> =
+  match Stdlib.Char.toAsciiCode(c) with
+  | Some(code) ->
+    let n = Stdlib.UInt8.toInt64(code)
+    if n >= 48 && n <= 57 then Option.Some(n - 48)
+    else if n >= 97 && n <= 102 then Option.Some(n - 87)
+    else if n >= 65 && n <= 70 then Option.Some(n - 55)
+    else Option.None
+  | None -> Option.None
+
+
+/// Four hex digits off the front of <param cs>
+let readHex4(cs: List<Char>): Option<(Int64 * List<Char>)> =
+  match cs with
+  | [a, b, c, d, ...rest] ->
+    match (hexValue(a), hexValue(b), hexValue(c), hexValue(d)) with
+    | (Some(w), Some(x), Some(y), Some(z)) -> Option.Some((((w * 16 + x) * 16 + y) * 16 + z, rest))
+    | _ -> Option.None
+  | _ -> Option.None
+
+
+let codepointText(code: Int64): String =
+  match Stdlib.Codepoint.fromInt64(code) with
+  | Some(cp) ->
+    match Stdlib.Char.fromCodepoint(cp) with
+    | Some(c) -> Stdlib.String.fromChar(c)
+    | None -> "?"
+  | None -> "?"
+
+
+/// A \u escape after the u, joining a surrogate pair: the text and what follows
+let readUnicodeEscape(cs: List<Char>): Option<(String * List<Char>)> =
+  match readHex4(cs) with
+  | None -> Option.None
+  | Some((high, rest)) ->
+    if high >= 55296 && high <= 56319 then
+      match rest with
+      | ['\\', 'u', ...afterU] ->
+        match readHex4(afterU) with
+        | Some((low, afterLow)) when low >= 56320 && low <= 57343 ->
+          let code = 65536 + (high - 55296) * 1024 + (low - 56320)
+          Option.Some((codepointText(code), afterLow))
+        | _ -> Option.Some((codepointText(65533), rest))
+      | _ -> Option.Some((codepointText(65533), rest))
+    else if high >= 56320 && high <= 57343 then
+      Option.Some((codepointText(65533), rest))
+    else
+      Option.Some((codepointText(high), rest))
+
+
+/// The body of a JSON string after its opening quote: the text and what follows the
+/// closing quote. <param acc> holds the pieces so far, reversed.
+let readString(cs: List<Char>, acc: List<String>): Option<(String * List<Char>)> =
+  match cs with
+  | [] -> Option.None
+  | ['"', ...rest] -> Option.Some((Stdlib.String.join(Stdlib.List.reverse(acc), ""), rest))
+  | ['\\', e, ...rest] ->
+    match e with
+    | '"' -> readString(rest, ["\"", ...acc])
+    | '\\' -> readString(rest, ["\\", ...acc])
+    | '/' -> readString(rest, ["/", ...acc])
+    | 'b' -> readString(rest, [codepointText(8), ...acc])
+    | 'f' -> readString(rest, [codepointText(12), ...acc])
+    | 'n' -> readString(rest, ["\n", ...acc])
+    | 'r' -> readString(rest, ["\r", ...acc])
+    | 't' -> readString(rest, ["\t", ...acc])
+    | 'u' ->
+      match readUnicodeEscape(rest) with
+      | Some((text, after)) -> readString(after, [text, ...acc])
+      | None -> Option.None
+    | _ -> Option.None
+  | [c, ...rest] -> readString(rest, [Stdlib.String.fromChar(c), ...acc])
+
+
+let startsWithWord(cs: List<Char>, word: String): Option<List<Char>> =
+  let w = Stdlib.String.toList(word)
+  let n = Stdlib.List.length(w)
+  if Stdlib.List.take(cs, n) == w then Option.Some(Stdlib.List.drop(cs, n)) else Option.None
+
+
+/// One JSON value from the front of <param cs>, after any whitespace
+let parseValue(input: List<Char>): ParseResult =
+  let cs = skipSpace(input)
+  match cs with
+  | [] -> ParseResult.ParseFailed("unexpected EOF", 0)
+  | ['{', ...rest] -> parseObject(skipSpace(rest), Dict {}, true)
+  | ['[', ...rest] -> parseArray(skipSpace(rest), [], true)
+  | ['"', ...rest] ->
+    match readString(rest, []) with
+    | Some((s, after)) -> ParseResult.Parsed(Value.Text(s), after)
+    | None -> ParseResult.ParseFailed("invalid string", 0)
+  | ['t', ...rest] -> readLiteral(rest, ['r', 'u', 'e'], "true", Value.Boolean(true))
+  | ['f', ...rest] -> readLiteral(rest, ['a', 'l', 's', 'e'], "false", Value.Boolean(false))
+  | ['n', ...rest] -> readLiteral(rest, ['u', 'l', 'l'], "null", Value.Null)
+  | [c, ...rest] ->
+    if Stdlib.Char.isDigit(c) || c == '-' then
+      let (text, after) = takeNumber(cs, [])
+      // Kept as written; checked here so a bad one fails where it is read
+      if validJsonNumber(text) then ParseResult.Parsed(Value.Number(Num.Raw(text)), after)
+      else ParseResult.ParseFailed($"invalid number literal {text}", Stdlib.List.length(cs))
+    else
+      badChar(cs, "looking for beginning of value")
+
+
+let parseArray(cs: List<Char>, acc: List<Value>, first: Bool): ParseResult =
+  match cs with
+  | [']', ...rest] when first -> ParseResult.Parsed(Value.Array([]), rest)
+  | _ ->
+    match parseValue(cs) with
+    | ParseFailed(e, left) -> ParseResult.ParseFailed(e, left)
+    | Parsed(v, after) ->
+      let items = [v, ...acc]
+      match skipSpace(after) with
+      | [',', ...rest] -> parseArray(rest, items, false)
+      | [']', ...rest] -> ParseResult.Parsed(Value.Array(Stdlib.List.reverse(items)), rest)
+      | other -> badChar(other, "after array element")
+
+
+let parseObject(cs: List<Char>, acc: Dict<String, Value>, first: Bool): ParseResult =
+  match cs with
+  | ['}', ...rest] when first -> ParseResult.Parsed(Value.Object(acc), rest)
+  | ['"', ...rest] ->
+    match readString(rest, []) with
+    | None -> ParseResult.ParseFailed("invalid string", 0)
+    | Some((key, afterKey)) ->
+      match skipSpace(afterKey) with
+      | [':', ...afterColon] ->
+        match parseValue(afterColon) with
+        | ParseFailed(e, left) -> ParseResult.ParseFailed(e, left)
+        | Parsed(v, after) ->
+          let fields = Stdlib.Dict.set(acc, key, v)
+          match skipSpace(after) with
+          | [',', ...more] -> parseObject(skipSpace(more), fields, false)
+          | ['}', ...more] -> ParseResult.Parsed(Value.Object(fields), more)
+          | other -> badChar(other, "after object key:value pair")
+      | other -> badChar(other, "after object key")
+  | other -> badChar(other, "looking for beginning of object key string")
+
+
+/// The JSON values at the front of <param text>, and the error that stopped reading, if any.
+/// The values before an error are kept: jq runs on them before reporting it
+let parseStream(text: String): (List<Value> * Stdlib.Option.Option<JsonError>) =
+  let cs = Stdlib.String.toList(text)
+  parseMany(cs, [], Stdlib.List.length(cs))
+
+
+let parseMany(cs: List<Char>, acc: List<Value>, total: Int64): (List<Value> * Stdlib.Option.Option<JsonError>) =
+  match skipSpace(cs) with
+  | [] -> (Stdlib.List.reverse(acc), Option.None)
+  | rest ->
+    match parseValue(rest) with
+    | Parsed(v, after) -> parseMany(after, [v, ...acc], total)
+    | ParseFailed(e, left) ->
+      (Stdlib.List.reverse(acc), Option.Some(JsonError { message = e, offset = total - left + 1 }))
+
+
+/// Every JSON value in <param text>, or the first error's message
+let parseAll(text: String): Result<List<Value>, String> =
+  match parseStream(text) with
+  | (values, None) -> Result.Ok(values)
+  | (_, Some(e)) -> Result.Error(e.message)
+
+
+/// Exactly one JSON value, as fromjson and --argjson take it
+let parseOneAt(text: String): Result<Value, JsonError> =
+  let cs = Stdlib.String.toList(text)
+  let total = Stdlib.List.length(cs)
+  match parseValue(cs) with
+  | ParseFailed(e, left) -> Result.Error(JsonError { message = e, offset = total - left + 1 })
+  | Parsed(v, after) ->
+    match skipSpace(after) with
+    | [] -> Result.Ok(v)
+    | rest ->
+      Result.Error(
+        JsonError
+          { message = "invalid character " + goQuoteChar(Stdlib.List.head(rest) |> Stdlib.Option.withDefault(' ')) + " after top-level value"
+            offset = total - Stdlib.List.length(rest) + 1 })
+
+
+let parseOne(text: String): Result<Value, String> =
+  parseOneAt(text) |> Stdlib.Result.mapError(fun e -> e.message)
+
+
+// ---------------------------------------------------------------------------
+// Pointing at an error in a query or in JSON, as gojq does
+
+/// The lines of <param cs>, each with the offset it starts at; \n, \r\n and \r all end one
+let linesOf(cs: List<Char>, start: Int64, current: List<Char>, acc: List<(List<Char> * Int64)>): List<(List<Char> * Int64)> =
+  let finish = fun _ -> [(Stdlib.List.reverse(current), start), ...acc]
+  match cs with
+  | [] -> if Stdlib.List.isEmpty(current) then acc else finish(())
+  | [c, ...rest] when isLineBreak(c) ->
+    linesOf(rest, start + Stdlib.List.length(current) + 1, [], finish(()))
+  | [c, ...rest] -> linesOf(rest, start, [c, ...current], acc)
+
+
+/// How many columns a terminal gives <param c>: two for East Asian wide characters
+let charWidth(c: Char): Int64 =
+  match Stdlib.Char.toCodepoint(c) with
+  | Some(cp) ->
+    let n = Stdlib.UInt32.toInt64(cp)
+    let wide =
+      (n >= 4352 && n <= 4447) || (n >= 11904 && n <= 42191) || (n >= 44032 && n <= 55203)
+      || (n >= 63744 && n <= 64255) || (n >= 65072 && n <= 65103) || (n >= 65280 && n <= 65376)
+      || (n >= 65504 && n <= 65510) || (n >= 131072 && n <= 262141)
+    if wide then 2 else 1
+  | None -> 1
+
+
+let byteLength(cs: List<Char>): Int64 =
+  Stdlib.Bytes.length(Stdlib.Utf8.encode(Stdlib.String.fromList(cs)))
+
+
+/// How many of the leading characters of <param cs> fit in <param limit> bytes
+let charsWithin(cs: List<Char>, limit: Int64, used: Int64, count: Int64): Int64 =
+  match cs with
+  | [] -> count
+  | [c, ...rest] ->
+    let size = Stdlib.Bytes.length(Stdlib.Utf8.encode(Stdlib.String.fromChar(c)))
+    if used + size > limit then count else charsWithin(rest, limit, used + size, count + 1)
+
+
+/// gojq's getLineByOffset: the line holding 1-based <param offset> (cut to at most 64
+/// characters around it), its number, and the column to put the caret at
+let lineAt(contents: String, offset: Int64): (String * Int64 * Int64) =
+  let lines = Stdlib.List.reverse(linesOf(Stdlib.String.toList(contents), 0, [], []))
+  let found =
+    Stdlib.List.fold(lines, ([], 0, offset, false), fun (acc, entry) ->
+      let (_, number, remaining, done) = acc
+      if done then acc
+      else
+        let (text, start) = entry
+        if offset <= start + Stdlib.List.length(text) + 1 then (text, number + 1, offset - start, true)
+        else (text, number + 1, remaining, false))
+  let (text, line, rel, _) = found
+  let len = Stdlib.List.length(text)
+  let clamped = Stdlib.min(Stdlib.max(rel - 1, 0), len)
+  // gojq cuts in bytes: up to 48 before the error, 64 in all, whole characters only
+  let bytesBefore = byteLength(Stdlib.List.take(text, clamped))
+  let skip = if bytesBefore > 48 then charsWithin(text, bytesBefore - 48, 0, 0) else 0
+  let afterSkip = Stdlib.List.drop(text, skip)
+  let shown = Stdlib.List.take(afterSkip, charsWithin(afterSkip, 64, 0, 0))
+  let at = Stdlib.min(clamped - skip, Stdlib.List.length(shown))
+  let column = Stdlib.List.fold(Stdlib.List.take(shown, at), 0, fun (w, c) -> w + charWidth(c))
+  (Stdlib.String.fromList(shown), line, column)
+
+
+/// "<what>: <name>\n    <line>\n    ^  <message>", or with the line number when the error is
+/// not on the first line (or <param numbered> says to number it anyway)
+let pointAt(
+  what: String,
+  name: String,
+  contents: String,
+  offset: Int64,
+  numbered: Bool,
+  message: String)
+  : String =
+  let (text, line, column) = lineAt(contents, offset)
+  if numbered || line > 1 then
+    let l = Stdlib.display(line)
+    what + ": " + name + ":" + l + "\n    " + l + " | " + text + "\n    "
+    + Stdlib.String.repeat(" ", column + Stdlib.String.length(l) + 3) + "^  " + message
+  else
+    what + ": " + name + "\n    " + text + "\n    " + Stdlib.String.repeat(" ", column) + "^  " + message
+
+
+// ---------------------------------------------------------------------------
+// Colored output (-C), as gojq's encoder writes it
+
+/// The SGR codes for each kind of token; "" leaves it uncolored
+type Colors =
+  { nullColor: String
+    falseColor: String
+    trueColor: String
+    numberColor: String
+    stringColor: String
+    keyColor: String
+    arrayColor: String
+    objectColor: String }
+
+
+val defaultColors: Colors =
+  Colors
+    { nullColor = "90"
+      falseColor = "33"
+      trueColor = "33"
+      numberColor = "36"
+      stringColor = "32"
+      keyColor = "34;1"
+      arrayColor = ""
+      objectColor = "" }
+
+
+/// GOJQ_COLORS: codes separated by `:`, in the order of Colors. As gojq reads it, every color
+/// is replaced: an empty or missing one is no color at all
+let colorsFrom(spec: String): Result<Colors, String> =
+  let given = Stdlib.String.split(spec, ":")
+  let bad = Stdlib.List.filter(given, fun c -> c != "" && Stdlib.Bool.not(validColor(c)))
+  match bad with
+  | [c, ..._] -> Result.Error("invalid color: " + quote(c))
+  | [] ->
+    let at = fun (i, fallback) ->
+      match Stdlib.List.getAt(given, i) with
+      | Some(c) -> c
+      | None -> fallback
+    Result.Ok(
+      Colors
+        { nullColor = at(0, "")
+          falseColor = at(1, "")
+          trueColor = at(2, "")
+          numberColor = at(3, "")
+          stringColor = at(4, "")
+          keyColor = at(5, "")
+          arrayColor = at(6, "")
+          objectColor = at(7, "") })
+
+
+/// Digits in groups separated by single `;`
+let validColor(c: String): Bool =
+  let groups = Stdlib.String.split(c, ";")
+  Stdlib.List.all(groups, fun g -> g != "" && Stdlib.List.all(Stdlib.String.toList(g), fun ch -> Stdlib.Char.isDigit(ch)))
+
+
+let paint(code: String, text: String): String =
+  if code == "" then text
+  else codepointText(27) + "[" + code + "m" + text + codepointText(27) + "[0m"
+
+
+/// <param v> as gojq's colored encoder writes it; <param indent> None is compact
+let toColoredJson(v: Value, c: Colors, indent: Stdlib.Option.Option<String>, depth: String): String =
+  let newline = fun d ->
+    match indent with
+    | Some(_) -> "\n" + d
+    | None -> ""
+  let inner =
+    match indent with
+    | Some(i) -> depth + i
+    | None -> depth
+  match v with
+  | Null -> paint(c.nullColor, "null")
+  | Boolean(true) -> paint(c.trueColor, "true")
+  | Boolean(false) -> paint(c.falseColor, "false")
+  | Number(Float(f)) when Stdlib.Float64.isNaN(f) -> paint(c.nullColor, "null")
+  | Number(n) -> paint(c.numberColor, numText(n))
+  | Text(s) -> paint(c.stringColor, quote(s))
+  | Array(items) ->
+    let shown =
+      Stdlib.List.map(items, fun x -> newline(inner) + toColoredJson(x, c, indent, inner))
+    let close = if Stdlib.List.isEmpty(items) then "" else newline(depth)
+    paint(c.arrayColor, "[") + Stdlib.String.join(shown, paint(c.arrayColor, ",")) + close + paint(c.arrayColor, "]")
+  | Object(d) ->
+    let space = if Stdlib.Option.isSome(indent) then " " else ""
+    let shown =
+      Stdlib.List.map(Stdlib.Dict.toList(d), fun pair ->
+        let (k, x) = pair
+        newline(inner) + paint(c.keyColor, quote(k)) + paint(c.objectColor, ":") + space + toColoredJson(x, c, indent, inner))
+    let close = if Stdlib.Dict.isEmpty(d) then "" else newline(depth)
+    paint(c.objectColor, "{") + Stdlib.String.join(shown, paint(c.objectColor, ",")) + close + paint(c.objectColor, "}")
+
+
+// ---------------------------------------------------------------------------
+// --stream: [path, leaf] events read straight from the text, as gojq's streaming decoder does,
+// so object keys come in the order written and the events before an error still come out
+
+type StreamStep =
+  /// The events so far (reversed) and the text after the value
+  | Streamed(List<Value>, List<Char>)
+  /// The events before the error, the message, and how many characters were left at it
+  | StreamFailed(List<Value>, String, Int64)
+
+
+let pathEvent(path: List<Value>, leaf: Stdlib.Option.Option<Value>): Value =
+  let p = Value.Array(Stdlib.List.reverse(path))
+  match leaf with
+  | Some(v) -> Value.Array([ p, v ])
+  | None -> Value.Array([ p ])
+
+
+/// The events of one value at <param path> (reversed), added to <param acc> (reversed)
+let streamValue(input: List<Char>, path: List<Value>, acc: List<Value>): StreamStep =
+  let cs = skipSpace(input)
+  match cs with
+  | ['[', ...rest] ->
+    match skipSpace(rest) with
+    | [']', ...after] -> StreamStep.Streamed([ pathEvent(path, Option.Some(Value.Array([]))), ...acc ], after)
+    | _ -> streamArray(rest, path, 0, acc)
+  | ['{', ...rest] ->
+    match skipSpace(rest) with
+    | ['}', ...after] -> StreamStep.Streamed([ pathEvent(path, Option.Some(Value.Object(Dict {}))), ...acc ], after)
+    | inner -> streamObject(inner, path, acc)
+  | _ ->
+    match parseValue(cs) with
+    | Parsed(v, after) -> StreamStep.Streamed([ pathEvent(path, Option.Some(v)), ...acc ], after)
+    | ParseFailed(e, left) -> StreamStep.StreamFailed(acc, e, left)
+
+
+let streamArray(cs: List<Char>, path: List<Value>, index: Int64, acc: List<Value>): StreamStep =
+  let here = [ int(index), ...path ]
+  match streamValue(cs, here, acc) with
+  | StreamFailed(events, e, left) -> StreamStep.StreamFailed(events, e, left)
+  | Streamed(events, after) ->
+    match skipSpace(after) with
+    | [',', ...more] -> streamArray(more, path, index + 1, events)
+    | [']', ...more] -> StreamStep.Streamed([ pathEvent(here, Option.None), ...events ], more)
+    | other ->
+      match badChar(other, "after array element") with
+      | ParseFailed(e, left) -> StreamStep.StreamFailed(events, e, left)
+      | _ -> StreamStep.StreamFailed(events, "unexpected EOF", 0)
+
+
+let streamObject(cs: List<Char>, path: List<Value>, acc: List<Value>): StreamStep =
+  let fail = fun (events, r) ->
+    match r with
+    | ParseFailed(e, left) -> StreamStep.StreamFailed(events, e, left)
+    | _ -> StreamStep.StreamFailed(events, "unexpected EOF", 0)
+  match cs with
+  | ['"', ...rest] ->
+    match readString(rest, []) with
+    | None -> StreamStep.StreamFailed(acc, "unexpected EOF", 0)
+    | Some((key, afterKey)) ->
+      match skipSpace(afterKey) with
+      | [':', ...afterColon] ->
+        let here = [ Value.Text(key), ...path ]
+        match streamValue(afterColon, here, acc) with
+        | StreamFailed(events, e, left) -> StreamStep.StreamFailed(events, e, left)
+        | Streamed(events, after) ->
+          match skipSpace(after) with
+          | [',', ...more] -> streamObject(skipSpace(more), path, events)
+          | ['}', ...more] -> StreamStep.Streamed([ pathEvent(here, Option.None), ...events ], more)
+          | other -> fail(events, badChar(other, "after object key:value pair"))
+      | other -> fail(acc, badChar(other, "after object key"))
+  | other -> fail(acc, badChar(other, "looking for beginning of object key string"))
+
+
+/// Every event of every value in <param text>, and the error that stopped reading, if any
+let streamText(text: String): (List<Value> * Stdlib.Option.Option<JsonError>) =
+  let cs = Stdlib.String.toList(text)
+  streamMany(cs, [], Stdlib.List.length(cs))
+
+
+let streamMany(cs: List<Char>, acc: List<Value>, total: Int64): (List<Value> * Stdlib.Option.Option<JsonError>) =
+  match skipSpace(cs) with
+  | [] -> (Stdlib.List.reverse(acc), Option.None)
+  | rest ->
+    match streamValue(rest, [], acc) with
+    | Streamed(events, after) -> streamMany(after, events, total)
+    | StreamFailed(events, e, left) ->
+      (Stdlib.List.reverse(events), Option.Some(JsonError { message = e, offset = total - left + 1 }))

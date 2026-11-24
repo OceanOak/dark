@@ -1,0 +1,922 @@
+// Runs a parsed jq program. A filter gives a lazy stream of outputs; each output
+// carries the path it was read from when a caller such as path() or |= asks for it.
+
+type Signal =
+  /// error(v), and every error jq raises, as a value
+  | Raised(Jq.Value.Value)
+  /// An error jq itself raises, such as a type error: its message
+  | Failure(String)
+  /// break $label, to the label with this id
+  | BreakTo(Int64)
+  /// halt and halt_error: the exit code, and what halt_error prints
+  | Halted(Int64, Stdlib.Option.Option<Jq.Value.Value>)
+
+
+type Out =
+  { value: Jq.Value.Value
+    /// Reversed: the last step first. None when the value was not read from the input.
+    path: Stdlib.Option.Option<List<Jq.Value.Value>> }
+
+
+type Stream =
+  | Done
+  | Failed(Signal)
+  | Yield(Out, Unit -> Stream)
+  /// The stream waits for whoever reads it (Jq.Cli) to answer a question about the inputs.
+  /// Dark has no mutable state, so what `input` consumes is kept by the reader, and every
+  /// combinator passes this through
+  | Ask(Question, Answer -> Stream)
+
+
+/// What a stream can ask its reader
+type Question =
+  /// `input`: the next input
+  | NextInput
+  /// `input_filename`: the file the input read last came from
+  | CurrentFile
+
+
+type Answer =
+  /// The next input, or None when there are no more
+  | Input(Stdlib.Option.Option<Jq.Value.Value>)
+  /// The current input's file, or None (with -n, before anything is read)
+  | File(Stdlib.Option.Option<String>)
+
+
+type Closure =
+  { name: String
+    params: List<String>
+    body: Jq.Parser.Ast
+    env: Env
+    /// A def can call itself; a filter argument cannot
+    recursive: Bool }
+
+
+type Env =
+  { vars: Dict<String, Jq.Value.Value>
+    fns: Dict<String, Closure>
+    labels: Dict<String, Int64>
+    inputs: List<Jq.Value.Value>
+    /// The file the current input came from; None with -n
+    filename: Stdlib.Option.Option<String>
+    /// builtin.jq's definitions, by name/arity. Each sees all the others, as in jq,
+    /// so a call that finds no closure in scope looks here
+    library: Dict<String, Jq.Parser.FnDef> }
+
+
+// ---------------------------------------------------------------------------
+// Streams
+
+/// The variable the module search paths are kept in, for modulemeta. No query can name it
+val libraryPathsVar: String = "*libraryPaths"
+
+
+let plain(v: Jq.Value.Value): Out = Out { value = v, path = Option.None }
+
+let one(o: Out): Stream = Stream.Yield(o, fun _ -> Stream.Done)
+
+let oneValue(v: Jq.Value.Value): Stream = one(plain(v))
+
+let raise(message: String): Stream = Stream.Failed(Signal.Failure(message))
+
+
+/// A native function's error, which is always one of jq's own messages
+let nativeError(e: Jq.Value.Value): Signal =
+  match e with
+  | Text(message) -> Signal.Failure(message)
+  | other -> Signal.Raised(other)
+
+
+let append(s: Stream, next: Unit -> Stream): Stream =
+  match s with
+  | Done -> next(())
+  | Failed(_) -> s
+  | Yield(o, rest) -> Stream.Yield(o, fun _ -> append(rest(()), next))
+  | Ask(q, k) -> Stream.Ask(q, fun v -> append(k(v), next))
+
+
+let flatMap(s: Stream, f: Out -> Stream): Stream =
+  match s with
+  | Done -> Stream.Done
+  | Failed(_) -> s
+  | Yield(o, rest) -> append(f(o), fun _ -> flatMap(rest(()), f))
+  | Ask(q, k) -> Stream.Ask(q, fun v -> flatMap(k(v), f))
+
+
+/// Every output of <param s>, handed to <param k>; waits for input as <param s> does
+let collectThen(s: Stream, acc: List<Out>, k: Result<List<Out>, Signal> -> Stream): Stream =
+  match s with
+  | Done -> k(Result.Ok(Stdlib.List.reverse(acc)))
+  | Failed(signal) -> k(Result.Error(signal))
+  | Yield(o, rest) -> collectThen(rest(()), [o, ...acc], k)
+  | Ask(q, f) -> Stream.Ask(q, fun v -> collectThen(f(v), acc, k))
+
+
+/// The last output of <param s> (None if there is none), handed to <param k>
+let lastThen(s: Stream, last: Stdlib.Option.Option<Out>, k: Result<Stdlib.Option.Option<Out>, Signal> -> Stream): Stream =
+  match s with
+  | Done -> k(Result.Ok(last))
+  | Failed(signal) -> k(Result.Error(signal))
+  | Yield(o, rest) -> lastThen(rest(()), Option.Some(o), k)
+  | Ask(q, f) -> Stream.Ask(q, fun v -> lastThen(f(v), last, k))
+
+
+/// What a construct that reads a whole stream at once says when the stream asks for input;
+/// those that matter (arrays, reduce, last) wait for it instead
+val inputHere: Signal = Signal.Failure("input is not supported inside this expression in jq-dark")
+
+
+let fromList(outs: List<Out>): Stream =
+  match outs with
+  | [] -> Stream.Done
+  | [o, ...rest] -> Stream.Yield(o, fun _ -> fromList(rest))
+
+
+/// Every output, or the signal that stopped the stream
+let collect(s: Stream, acc: List<Out>): Result<List<Out>, Signal> =
+  match s with
+  | Done -> Result.Ok(Stdlib.List.reverse(acc))
+  | Failed(signal) -> Result.Error(signal)
+  | Yield(o, rest) -> collect(rest(()), [o, ...acc])
+  | Ask(_, _) -> Result.Error(inputHere)
+
+
+let collectValues(s: Stream): Result<List<Jq.Value.Value>, Signal> =
+  collect(s, []) |> Stdlib.Result.map(fun outs -> Stdlib.List.map(outs, fun o -> o.value))
+
+
+/// The last output, or None for an empty stream
+let lastOf(s: Stream, last: Stdlib.Option.Option<Out>): Result<Stdlib.Option.Option<Out>, Signal> =
+  match s with
+  | Done -> Result.Ok(last)
+  | Failed(signal) -> Result.Error(signal)
+  | Yield(o, rest) -> lastOf(rest(()), Option.Some(o))
+  | Ask(_, _) -> Result.Error(inputHere)
+
+
+/// The first output, without running the rest of the stream
+let firstOf(s: Stream): Result<Stdlib.Option.Option<Out>, Signal> =
+  match s with
+  | Done -> Result.Ok(Option.None)
+  | Failed(signal) -> Result.Error(signal)
+  | Yield(o, _) -> Result.Ok(Option.Some(o))
+  | Ask(_, _) -> Result.Error(inputHere)
+
+
+let fromNative(r: Jq.Natives.NativeResult, path: Stdlib.Option.Option<List<Jq.Value.Value>>): Stream =
+  match r with
+  | Ok(v) -> one(Out { value = v, path = path })
+  | Error(e) -> Stream.Failed(nativeError(e))
+
+
+let extendPath(path: Stdlib.Option.Option<List<Jq.Value.Value>>, key: Jq.Value.Value): Stdlib.Option.Option<List<Jq.Value.Value>> =
+  Stdlib.Option.map(path, fun p -> [key, ...p])
+
+
+/// Every combination of one output from each filter, the first varying fastest, as gojq
+/// runs a function's arguments
+let product(filters: List<Jq.Parser.Ast>, env: Env, input: Out, acc: List<Jq.Value.Value>, k: List<Jq.Value.Value> -> Stream): Stream =
+  productReversed(Stdlib.List.reverse(filters), env, input, acc, k)
+
+
+/// Over the filters last first: prepending each value leaves them in argument order
+let productReversed(filters: List<Jq.Parser.Ast>, env: Env, input: Out, acc: List<Jq.Value.Value>, k: List<Jq.Value.Value> -> Stream): Stream =
+  match filters with
+  | [] -> k(acc)
+  | [f, ...rest] ->
+    flatMap(eval(f, env, plain(input.value)), fun o -> productReversed(rest, env, input, [o.value, ...acc], k))
+
+
+// ---------------------------------------------------------------------------
+// Evaluation
+
+let eval(ast: Jq.Parser.Ast, env: Env, input: Out): Stream =
+  match ast with
+  | Identity -> one(input)
+  | RecurseAll -> callFn("recurse", [], env, input)
+  | Field(target, name) ->
+    flatMap(eval(target, env, input), fun o -> indexOut(o, Jq.Value.Value.Text(name), tracking(input)))
+  | Index(target, key) ->
+    // the key varies slowest, as in gojq
+    flatMap(eval(key, env, plain(input.value)), fun k ->
+      flatMap(eval(target, env, input), fun o -> indexOut(o, k.value, tracking(input))))
+  | Slice(target, from, upto) ->
+    let fromAst = from |> Stdlib.Option.withDefault(Jq.Parser.Ast.Literal(Jq.Value.Value.Null))
+    let uptoAst = upto |> Stdlib.Option.withDefault(Jq.Parser.Ast.Literal(Jq.Value.Value.Null))
+    flatMap(eval(fromAst, env, plain(input.value)), fun f ->
+      flatMap(eval(uptoAst, env, plain(input.value)), fun u ->
+        flatMap(eval(target, env, input), fun o ->
+          let bounds = Stdlib.Dict.fromList([ ("start", f.value), ("end", u.value) ])
+          indexOut(o, Jq.Value.Value.Object(bounds), tracking(input)))))
+  | Iterate(target) -> flatMap(eval(target, env, input), fun o -> iterate(o, tracking(input)))
+  | Try(body, handler) -> catchErrors(eval(body, env, input), handler, env)
+  | Literal(v) -> oneValue(v)
+  | Interpolated(format, pieces) -> interpolate(format, Stdlib.List.reverse(pieces), env, input, [])
+  | FormatAll(name) -> fromNative(formatValue(name, input.value), Option.None)
+  | EmptyArray -> oneValue(Jq.Value.Value.Array([]))
+  | ArrayOf(inner) ->
+    collectThen(eval(inner, env, plain(input.value)), [], fun r ->
+      match r with
+      | Ok(outs) -> oneValue(Jq.Value.Value.Array(Stdlib.List.map(outs, fun o -> o.value)))
+      | Error(signal) -> Stream.Failed(signal))
+  | ObjectOf(entries) -> buildObject(entries, env, input, Dict {})
+  | Negate(inner) ->
+    flatMap(eval(inner, env, input), fun o ->
+      match o.value with
+      | Number(n) -> fromNative(Jq.Natives.negate(n), Option.None)
+      | v -> raise("cannot negate: " + Jq.Value.typePreview(v)))
+  | Pipe(left, right) -> flatMap(eval(left, env, input), fun o -> eval(right, env, o))
+  | Comma(left, right) -> append(eval(left, env, input), fun _ -> eval(right, env, input))
+  | Binary(op, left, right) ->
+    flatMap(eval(right, env, plain(input.value)), fun r ->
+      flatMap(eval(left, env, plain(input.value)), fun l ->
+        fromNative(Jq.Natives.binop(op, l.value, r.value), Option.None)))
+  | And(left, right) ->
+    flatMap(eval(left, env, plain(input.value)), fun l ->
+      if Jq.Value.truthy(l.value) then
+        flatMap(eval(right, env, plain(input.value)), fun r ->
+          oneValue(Jq.Value.Value.Boolean(Jq.Value.truthy(r.value))))
+      else
+        oneValue(Jq.Value.Value.Boolean(false)))
+  | Or(left, right) ->
+    flatMap(eval(left, env, plain(input.value)), fun l ->
+      if Jq.Value.truthy(l.value) then
+        oneValue(Jq.Value.Value.Boolean(true))
+      else
+        flatMap(eval(right, env, plain(input.value)), fun r ->
+          oneValue(Jq.Value.Value.Boolean(Jq.Value.truthy(r.value)))))
+  | Alternative(left, right) -> alternative(eval(left, env, input), false, fun _ -> eval(right, env, input))
+  | Update(op, lhs, rhs) -> update(op, lhs, rhs, env, input)
+  | If(cond, thenBranch, elseBranch) ->
+    flatMap(eval(cond, env, plain(input.value)), fun c ->
+      if Jq.Value.truthy(c.value) then eval(thenBranch, env, input)
+      else
+        match elseBranch with
+        | Some(e) -> eval(e, env, input)
+        | None -> one(input))
+  | Reduce(source, patterns, init, step) ->
+    flatMap(eval(init, env, plain(input.value)), fun start ->
+      reduce(eval(source, env, plain(input.value)), patterns, step, env, start.value))
+  | Foreach(source, patterns, init, step, extract) ->
+    flatMap(eval(init, env, plain(input.value)), fun start ->
+      foreach(eval(source, env, plain(input.value)), patterns, step, extract, env, start.value))
+  | Bind(source, patterns, body) ->
+    flatMap(eval(source, env, plain(input.value)), fun s ->
+      bindAlternatives(patterns, patterns, s.value, env, input, body))
+  | Label(name, body) ->
+    let id = Stdlib.Int64.random(1, 9000000000000000000)
+    let inner = { env with labels = Stdlib.Dict.set(env.labels, name, id) }
+    catchBreak(eval(body, inner, input), id)
+  | Break(name) ->
+    match Stdlib.Dict.get(env.labels, name) with
+    | Some(id) -> Stream.Failed(Signal.BreakTo(id))
+    | None -> raise("$*label-" + name + " is not defined")
+  | Var(name) ->
+    match Stdlib.Dict.get(env.vars, name) with
+    | Some(v) -> oneValue(v)
+    | None ->
+      if name == "ENV" then
+        let vars = Stdlib.Dict.mapValues(Stdlib.Env.getAll(), fun v -> Jq.Value.Value.Text(v))
+        oneValue(Jq.Value.Value.Object(vars))
+      else
+        raise("variable not defined: $" + name)
+  | Call(name, args) -> callFn(name, args, env, input)
+  | Defs(defs, body) -> eval(body, define(defs, env), input)
+
+
+let define(defs: List<Jq.Parser.FnDef>, env: Env): Env =
+  Stdlib.List.fold(defs, env, fun (acc, d) ->
+    let closure =
+      Closure { name = d.name, params = d.params, body = d.body, env = acc, recursive = true }
+    { acc with fns = Stdlib.Dict.set(acc.fns, d.name + "/" + Stdlib.display(Stdlib.List.length(d.params)), closure) })
+
+
+/// @name applied to a value; @urid lives with the other decoders in Jq.Extra
+let formatValue(name: String, v: Jq.Value.Value): Jq.Natives.NativeResult =
+  match Jq.Extra.call("format", v, [Jq.Value.Value.Text(name)]) with
+  | Some(r) -> r
+  | None -> Jq.Natives.format(name, v)
+
+
+/// Whether paths are being tracked here: path() and the assignments evaluate with the input's
+/// path known, and everything else with none
+let tracking(input: Out): Bool = Stdlib.Option.isSome(input.path)
+
+
+/// An indexed or iterated value that has lost its path while paths are tracked, such as the
+/// `{}` of `path({}.x)`: gojq refuses it at that point, naming it. Not quite gojq, which keeps
+/// an array or object on the path while it is the very same one in memory; Dark has no identity
+let lostPath(o: Out, tracked: Bool): Bool = tracked && Stdlib.Option.isNone(o.path)
+
+
+let indexOut(o: Out, key: Jq.Value.Value, tracked: Bool): Stream =
+  if lostPath(o, tracked) then raise("invalid path against: " + Jq.Value.typePreview(o.value))
+  else fromNative(Jq.Natives.index(o.value, key), extendPath(o.path, key))
+
+
+let iterate(o: Out, tracked: Bool): Stream =
+  match o.value with
+  | Array(_) when lostPath(o, tracked) -> raise("invalid path on iterating against: " + Jq.Value.typePreview(o.value))
+  | Object(_) when lostPath(o, tracked) -> raise("invalid path on iterating against: " + Jq.Value.typePreview(o.value))
+  | Array(items) ->
+    fromList(Stdlib.List.indexedMap(items, fun (i, item) ->
+      Out { value = item, path = extendPath(o.path, Jq.Value.int(i)) }))
+  | Object(d) ->
+    fromList(Stdlib.List.map(Stdlib.Dict.toList(d), fun ((k, item)) ->
+      Out { value = item, path = extendPath(o.path, Jq.Value.Value.Text(k)) }))
+  | v -> raise("cannot iterate over: " + Jq.Value.typePreview(v))
+
+
+/// try's body: an error ends the stream (and runs the handler); break and halt pass on
+let catchErrors(s: Stream, handler: Stdlib.Option.Option<Jq.Parser.Ast>, env: Env): Stream =
+  match s with
+  | Done -> s
+  | Yield(o, rest) -> Stream.Yield(o, fun _ -> catchErrors(rest(()), handler, env))
+  | Ask(q, k) -> Stream.Ask(q, fun v -> catchErrors(k(v), handler, env))
+  | Failed(Raised(v)) ->
+    match handler with
+    | None -> Stream.Done
+    | Some(h) -> eval(h, env, plain(v))
+  | Failed(Failure(message)) ->
+    match handler with
+    | None -> Stream.Done
+    | Some(h) -> eval(h, env, plain(Jq.Value.Value.Text(message)))
+  | Failed(_) -> s
+
+
+let catchBreak(s: Stream, id: Int64): Stream =
+  match s with
+  | Yield(o, rest) -> Stream.Yield(o, fun _ -> catchBreak(rest(()), id))
+  | Ask(q, k) -> Stream.Ask(q, fun v -> catchBreak(k(v), id))
+  | Failed(BreakTo(target)) when target == id -> Stream.Done
+  | _ -> s
+
+
+/// `a // b`: the truthy outputs of a, errors in a ignored, or b when there are none
+let alternative(s: Stream, found: Bool, otherwise: Unit -> Stream): Stream =
+  match s with
+  | Yield(o, rest) ->
+    if Jq.Value.truthy(o.value) then
+      Stream.Yield(o, fun _ -> alternative(rest(()), true, otherwise))
+    else
+      alternative(rest(()), found, otherwise)
+  | Ask(q, k) -> Stream.Ask(q, fun v -> alternative(k(v), found, otherwise))
+  | Failed(BreakTo(_)) -> s
+  | _ -> if found then Stream.Done else otherwise(())
+
+
+let interpolate(
+  format: Stdlib.Option.Option<String>,
+  pieces: List<Jq.Parser.StrPiece>,
+  env: Env,
+  input: Out,
+  acc: List<String>)
+  : Stream =
+  match pieces with
+  // <param pieces> come last first, so the first interpolation varies fastest, as in gojq,
+  // and each piece is put in front of what follows it
+  | [] -> oneValue(Jq.Value.Value.Text(Stdlib.String.join(acc, "")))
+  | [Lit(t), ...rest] -> interpolate(format, rest, env, input, [t, ...acc])
+  | [Expr(e), ...rest] ->
+    flatMap(eval(e, env, plain(input.value)), fun o ->
+      let piece =
+        match format with
+        | None -> Result.Ok(Jq.Natives.toText(o.value))
+        | Some(f) ->
+          match formatValue(f, o.value) with
+          | Ok(Text(t)) -> Result.Ok(t)
+          | Ok(other) -> Result.Ok(Jq.Natives.toText(other))
+          | Error(e) -> Result.Error(e)
+      match piece with
+      | Ok(t) -> interpolate(format, rest, env, input, [t, ...acc])
+      | Error(e) -> Stream.Failed(nativeError(e)))
+
+
+let buildObject(entries: List<(Jq.Parser.Ast * Jq.Parser.Ast)>, env: Env, input: Out, acc: Dict<String, Jq.Value.Value>): Stream =
+  match entries with
+  | [] -> oneValue(Jq.Value.Value.Object(acc))
+  | [(keyAst, valueAst), ...rest] ->
+    flatMap(eval(keyAst, env, plain(input.value)), fun k ->
+      match k.value with
+      | Text(key) ->
+        // a shorthand entry's value reads the key just computed (Jq.Parser.entryKey)
+        let withKey = { env with vars = Stdlib.Dict.set(env.vars, Jq.Parser.entryKey, k.value) }
+        flatMap(eval(valueAst, withKey, plain(input.value)), fun v ->
+          buildObject(rest, env, input, Stdlib.Dict.set(acc, key, v.value)))
+      | other -> raise("expected a string for object key but got: " + Jq.Value.typePreview(other)))
+
+
+// ---------------------------------------------------------------------------
+// Paths and updates
+
+/// The paths <param ast> reads from <param input>
+let paths(ast: Jq.Parser.Ast, env: Env, input: Jq.Value.Value): Stream =
+  flatMap(eval(ast, env, Out { value = input, path = Option.Some([]) }), fun o ->
+    match o.path with
+    | Some(p) -> oneValue(Jq.Value.Value.Array(Stdlib.List.reverse(p)))
+    // gojq keeps a scalar on the path while it equals the value there; for a value that lost
+    // its path, that is the input itself (`path(. = .x)` on null is [])
+    | None when isScalar(o.value) && Jq.Value.equal(o.value, input) -> oneValue(Jq.Value.Value.Array([]))
+    | None -> raise("invalid path against: " + Jq.Value.typePreview(o.value)))
+
+
+let isScalar(v: Jq.Value.Value): Bool =
+  match v with
+  | Array(_) -> false
+  | Object(_) -> false
+  | _ -> true
+
+
+let getpathValue(v: Jq.Value.Value, p: Jq.Value.Value): Result<Jq.Value.Value, Signal> =
+  match p with
+  | Array(steps) -> Jq.Natives.getpath(v, steps) |> Stdlib.Result.mapError(fun e -> nativeError(e))
+  | _ -> Result.Error(Signal.Failure(("invalid path")))
+
+
+let setpathValue(v: Jq.Value.Value, p: Jq.Value.Value, x: Jq.Value.Value): Result<Jq.Value.Value, Signal> =
+  match p with
+  | Array(steps) ->
+    // an assignment is setpath underneath, and gojq's errors say so
+    Jq.Natives.appliedError("setpath(" + Jq.Value.preview(p) + "; " + Jq.Value.preview(x) + ")", v, Jq.Natives.setpath(v, steps, x))
+    |> Stdlib.Result.mapError(fun e -> nativeError(e))
+  | _ -> Result.Error(Signal.Failure(("invalid path")))
+
+
+/// Folds <param step> over every path of <param lhs>, stopping at the first error
+let foldPaths(
+  lhs: Jq.Parser.Ast,
+  env: Env,
+  input: Jq.Value.Value,
+  step: (Jq.Value.Value, Jq.Value.Value) -> Result<Jq.Value.Value, Signal>)
+  : Stream =
+  match collectValues(paths(lhs, env, input)) with
+  | Error(signal) -> Stream.Failed(signal)
+  | Ok(ps) ->
+    let result =
+      Stdlib.List.fold(ps, Result.Ok(input), fun (acc, p) ->
+        match acc with
+        | Ok(current) -> step(current, p)
+        | err -> err)
+    match result with
+    | Ok(v) -> oneValue(v)
+    | Error(signal) -> Stream.Failed(signal)
+
+
+let update(op: String, lhs: Jq.Parser.Ast, rhs: Jq.Parser.Ast, env: Env, input: Out): Stream =
+  match op with
+  | "|=" ->
+    // the first output of rhs replaces each value; no output deletes it
+    match collectValues(paths(lhs, env, input.value)) with
+    | Error(signal) -> Stream.Failed(signal)
+    | Ok(ps) ->
+      let result =
+        Stdlib.List.fold(ps, Result.Ok((input.value, [])), fun (acc, p) ->
+          match acc with
+          | Ok((current, deletions)) ->
+            match getpathValue(current, p) with
+            | Error(e) -> Result.Error(e)
+            | Ok(old) ->
+              match firstOf(eval(rhs, env, plain(old))) with
+              | Error(e) -> Result.Error(e)
+              | Ok(Some(o)) ->
+                setpathValue(current, p, o.value) |> Stdlib.Result.map(fun v -> (v, deletions))
+              | Ok(None) -> Result.Ok((current, [p, ...deletions]))
+          | err -> err)
+      match result with
+      | Error(signal) -> Stream.Failed(signal)
+      | Ok((v, [])) -> oneValue(v)
+      | Ok((v, deletions)) -> fromNative(Jq.Natives.delpaths(v, Jq.Value.Value.Array(deletions)), Option.None)
+  | "=" ->
+    flatMap(eval(rhs, env, plain(input.value)), fun r ->
+      foldPaths(lhs, env, input.value, fun (current, p) -> setpathValue(current, p, r.value)))
+  | _ ->
+    // `a op= b`: b is computed against `.`, then each path is updated with it
+    let arith = Stdlib.String.first(op, Stdlib.String.length(op) - 1)
+    flatMap(eval(rhs, env, plain(input.value)), fun r ->
+      foldPaths(lhs, env, input.value, fun (current, p) ->
+        match getpathValue(current, p) with
+        | Error(e) -> Result.Error(e)
+        | Ok(old) ->
+          let combined =
+            if arith == "//" then
+              Result.Ok(if Jq.Value.truthy(old) then old else r.value)
+            else
+              Jq.Natives.binop(arith, old, r.value) |> Stdlib.Result.mapError(fun e -> nativeError(e))
+          match combined with
+          | Ok(v) -> setpathValue(current, p, v)
+          | Error(e) -> Result.Error(e)))
+
+
+// ---------------------------------------------------------------------------
+// reduce, foreach and destructuring
+
+let reduce(
+  source: Stream,
+  patterns: List<Jq.Parser.Pattern>,
+  step: Jq.Parser.Ast,
+  env: Env,
+  acc: Jq.Value.Value)
+  : Stream =
+  match source with
+  | Done -> oneValue(acc)
+  | Failed(_) -> source
+  | Ask(q, k) -> Stream.Ask(q, fun v -> reduce(k(v), patterns, step, env, acc))
+  | Yield(item, rest) ->
+    reduceItem(patterns, patterns, item.value, step, env, acc, fun r ->
+      match r with
+      | Error(signal) -> Stream.Failed(signal)
+      // an update with no output leaves the state as it was, as in gojq
+      | Ok(Some(o)) -> reduce(rest(()), patterns, step, env, o.value)
+      | Ok(None) -> reduce(rest(()), patterns, step, env, acc))
+
+
+/// The update's last output for one item, each pattern tried in turn while the one before
+/// it raises an error
+let reduceItem(
+  all: List<Jq.Parser.Pattern>,
+  remaining: List<Jq.Parser.Pattern>,
+  v: Jq.Value.Value,
+  step: Jq.Parser.Ast,
+  env: Env,
+  acc: Jq.Value.Value,
+  k: Result<Stdlib.Option.Option<Out>, Signal> -> Stream)
+  : Stream =
+  let next = fun attempt ->
+    match attempt with
+    | Error(signal) when retries(signal) && Stdlib.Bool.not(Stdlib.List.isEmpty(remaining |> Stdlib.List.drop(1))) ->
+      reduceItem(all, Stdlib.List.drop(remaining, 1), v, step, env, acc, k)
+    | other -> k(other)
+  match remaining with
+  | [] -> k(Result.Ok(Option.None))
+  | [pattern, ..._] ->
+    match destructure(pattern, v, alternativesBase(all, env)) with
+    | Ok(inner) -> lastThen(eval(step, inner, plain(acc)), Option.None, next)
+    | Error(signal) -> next(Result.Error(signal))
+
+
+/// Whether an error moves on to the next ?// alternative: a raised error does; break and
+/// halt do not
+let retries(signal: Signal): Bool =
+  match signal with
+  | Raised(_) -> true
+  | Failure(_) -> true
+  | _ -> false
+
+
+/// With ?// alternatives, every variable any of them binds starts as null
+let alternativesBase(all: List<Jq.Parser.Pattern>, env: Env): Env =
+  if Stdlib.List.length(all) > 1 then
+    let names = Stdlib.List.flatten(Stdlib.List.map(all, fun p -> patternVars(p)))
+    { env with vars = Stdlib.List.fold(names, env.vars, fun (acc, name) -> Stdlib.Dict.set(acc, name, Jq.Value.Value.Null)) }
+  else
+    env
+
+
+let foreach(
+  source: Stream,
+  patterns: List<Jq.Parser.Pattern>,
+  step: Jq.Parser.Ast,
+  extract: Stdlib.Option.Option<Jq.Parser.Ast>,
+  env: Env,
+  acc: Jq.Value.Value)
+  : Stream =
+  match source with
+  | Done -> Stream.Done
+  | Failed(_) -> source
+  | Ask(q, k) -> Stream.Ask(q, fun v -> foreach(k(v), patterns, step, extract, env, acc))
+  | Yield(item, rest) ->
+    match patterns with
+    | [pattern] ->
+      // one pattern: lazily, so a generator in the update or extract can be cut short
+      match destructure(pattern, item.value, env) with
+      | Error(signal) -> Stream.Failed(signal)
+      | Ok(inner) ->
+        let emit =
+          fun state ->
+            match extract with
+            | Some(e) -> eval(e, inner, plain(state))
+            | None -> oneValue(state)
+        let next = fun last -> foreach(rest(()), patterns, step, extract, env, last)
+        foreachStates(eval(step, inner, plain(acc)), acc, emit, next)
+    | _ ->
+      // alternatives: each item worked out in full, so an error part way through it can
+      // move on to the next pattern without touching the items after it
+      match foreachItem(patterns, patterns, item.value, step, extract, env, acc) with
+      | Error(signal) -> Stream.Failed(signal)
+      | Ok((outs, last)) ->
+        append(fromList(Stdlib.List.map(outs, fun v -> plain(v))), fun _ ->
+          foreach(rest(()), patterns, step, extract, env, last))
+
+
+/// One item's outputs and the state after it, trying each ?// pattern in turn
+let foreachItem(
+  all: List<Jq.Parser.Pattern>,
+  remaining: List<Jq.Parser.Pattern>,
+  v: Jq.Value.Value,
+  step: Jq.Parser.Ast,
+  extract: Stdlib.Option.Option<Jq.Parser.Ast>,
+  env: Env,
+  acc: Jq.Value.Value)
+  : Result<(List<Jq.Value.Value> * Jq.Value.Value), Signal> =
+  match remaining with
+  | [] -> Result.Ok(([], acc))
+  | [pattern, ...others] ->
+    let attempt =
+      match destructure(pattern, v, alternativesBase(all, env)) with
+      | Error(signal) -> Result.Error(signal)
+      | Ok(inner) ->
+        match collectValues(eval(step, inner, plain(acc))) with
+        | Error(signal) -> Result.Error(signal)
+        | Ok(states) ->
+          let outputs =
+            Stdlib.List.fold(states, Result.Ok([]), fun (sofar, state) ->
+              match sofar with
+              | Error(e) -> Result.Error(e)
+              | Ok(done) ->
+                match extract with
+                | None -> Result.Ok([...done, state])
+                | Some(e) ->
+                  match collectValues(eval(e, inner, plain(state))) with
+                  | Ok(more) -> Result.Ok([...done, ...more])
+                  | Error(signal) -> Result.Error(signal))
+          match outputs with
+          | Error(signal) -> Result.Error(signal)
+          | Ok(outs) -> Result.Ok((outs, Stdlib.List.last(states) |> Stdlib.Option.withDefault(acc)))
+    match attempt with
+    | Error(signal) when retries(signal) && Stdlib.Bool.not(Stdlib.List.isEmpty(others)) ->
+      foreachItem(all, others, v, step, extract, env, acc)
+    | other -> other
+
+
+let foreachStates(
+  states: Stream,
+  last: Jq.Value.Value,
+  emit: Jq.Value.Value -> Stream,
+  next: Jq.Value.Value -> Stream)
+  : Stream =
+  match states with
+  | Done -> next(last)
+  | Failed(_) -> states
+  | Yield(o, rest) -> append(emit(o.value), fun _ -> foreachStates(rest(()), o.value, emit, next))
+  | Ask(q, k) -> Stream.Ask(q, fun v -> foreachStates(k(v), last, emit, next))
+
+
+/// The variables a pattern binds in <param v>
+let destructure(pattern: Jq.Parser.Pattern, v: Jq.Value.Value, env: Env): Result<Env, Signal> =
+  match pattern with
+  | PVar(name) -> Result.Ok({ env with vars = Stdlib.Dict.set(env.vars, name, v) })
+  | PAlso(name, inner) -> destructure(inner, v, { env with vars = Stdlib.Dict.set(env.vars, name, v) })
+  | PArray(patterns) ->
+    match v with
+    | Array(_) ->
+      Stdlib.List.fold(Stdlib.List.indexedMap(patterns, fun (i, p) -> (i, p)), Result.Ok(env), fun (acc, (i, p)) ->
+        match acc with
+        | Ok(e) ->
+          match Jq.Natives.index(v, Jq.Value.int(i)) with
+          | Ok(item) -> destructure(p, item, e)
+          | Error(err) -> Result.Error(nativeError(err))
+        | err -> err)
+    | Null ->
+      Stdlib.List.fold(patterns, Result.Ok(env), fun (acc, p) ->
+        match acc with
+        | Ok(e) -> destructure(p, Jq.Value.Value.Null, e)
+        | err -> err)
+    | _ -> Result.Error(Signal.Failure(("expected an array but got: " + Jq.Value.typePreview(v))))
+  | PObject(entries) ->
+    Stdlib.List.fold(entries, Result.Ok(env), fun (acc, (keyAst, p)) ->
+      match acc with
+      | Ok(e) ->
+        match firstOf(eval(keyAst, e, plain(v))) with
+        | Error(signal) -> Result.Error(signal)
+        | Ok(Some(k)) ->
+          match (v, k.value) with
+          | (Object(_), Text(_)) ->
+            match Jq.Natives.index(v, k.value) with
+            | Ok(item) -> destructure(p, item, e)
+            | Error(err) -> Result.Error(nativeError(err))
+          | (Null, Text(_)) -> destructure(p, Jq.Value.Value.Null, e)
+          | (_, Text(_)) -> Result.Error(Signal.Failure(("expected an object but got: " + Jq.Value.typePreview(v))))
+          | (_, other) -> Result.Error(Signal.Failure(("expected a string for object key but got: " + Jq.Value.typePreview(other))))
+        | Ok(None) -> Result.Ok(e)
+      | err -> err)
+
+
+/// Every variable any of the patterns names, so `?//` leaves the unmatched ones null
+let patternVars(pattern: Jq.Parser.Pattern): List<String> =
+  match pattern with
+  | PVar(name) -> [name]
+  | PAlso(name, inner) -> [name, ...patternVars(inner)]
+  | PArray(ps) -> Stdlib.List.flatten(Stdlib.List.map(ps, fun p -> patternVars(p)))
+  | PObject(entries) -> Stdlib.List.flatten(Stdlib.List.map(entries, fun ((_, p)) -> patternVars(p)))
+
+
+/// `source as p1 ?// p2 | body`: the next pattern runs when one fails
+let bindAlternatives(
+  all: List<Jq.Parser.Pattern>,
+  remaining: List<Jq.Parser.Pattern>,
+  v: Jq.Value.Value,
+  env: Env,
+  input: Out,
+  body: Jq.Parser.Ast)
+  : Stream =
+  match remaining with
+  | [] -> Stream.Done
+  | [pattern, ...others] ->
+    let allNull =
+      Stdlib.List.fold(Stdlib.List.flatten(Stdlib.List.map(all, fun p -> patternVars(p))), env.vars, fun (acc, name) ->
+        Stdlib.Dict.set(acc, name, Jq.Value.Value.Null))
+    let base = if Stdlib.List.length(all) > 1 then { env with vars = allNull } else env
+    let attempt =
+      match destructure(pattern, v, base) with
+      | Ok(inner) -> eval(body, inner, input)
+      | Error(signal) -> Stream.Failed(signal)
+    match others with
+    | [] -> attempt
+    | _ -> orNext(attempt, fun _ -> bindAlternatives(all, others, v, env, input, body))
+
+
+let orNext(s: Stream, next: Unit -> Stream): Stream =
+  match s with
+  | Yield(o, rest) -> Stream.Yield(o, fun _ -> orNext(rest(()), next))
+  | Ask(q, k) -> Stream.Ask(q, fun v -> orNext(k(v), next))
+  | Failed(Raised(_)) -> next(())
+  | Failed(Failure(_)) -> next(())
+  | _ -> s
+
+
+// ---------------------------------------------------------------------------
+// Calls
+
+let callFn(name: String, args: List<Jq.Parser.Ast>, env: Env, input: Out): Stream =
+  let key = name + "/" + Stdlib.display(Stdlib.List.length(args))
+  match Stdlib.Dict.get(env.fns, key) with
+  | Some(closure) -> invoke(closure, args, env, input)
+  | None ->
+    match Stdlib.Dict.get(env.library, key) with
+    | Some(d) ->
+      let libraryEnv =
+        Env { vars = Dict {}, fns = Dict {}, labels = Dict {}, inputs = env.inputs, filename = env.filename, library = env.library }
+      let closure = Closure { name = d.name, params = d.params, body = d.body, env = libraryEnv, recursive = true }
+      invoke(closure, args, env, input)
+    | None -> callNative(name, args, env, input)
+
+
+let invoke(closure: Closure, args: List<Jq.Parser.Ast>, caller: Env, input: Out): Stream =
+  let key = closure.name + "/" + Stdlib.display(Stdlib.List.length(closure.params))
+  let self =
+    if closure.recursive then
+      { closure.env with fns = Stdlib.Dict.set(closure.env.fns, key, closure), inputs = caller.inputs }
+    else
+      { closure.env with inputs = caller.inputs }
+  bindParams(Stdlib.List.zipShortest(closure.params, args), caller, input, self, fun bodyEnv ->
+    eval(closure.body, bodyEnv, input))
+
+
+/// Filter parameters become closures over the caller; value parameters ($x) are run
+/// first, once per combination of their outputs
+let bindParams(
+  pairs: List<(String * Jq.Parser.Ast)>,
+  caller: Env,
+  input: Out,
+  acc: Env,
+  k: Env -> Stream)
+  : Stream =
+  match pairs with
+  | [] -> k(acc)
+  | [(param, arg), ...rest] ->
+    if Stdlib.String.startsWith(param, "$") then
+      let name = Stdlib.String.dropFirst(param, 1)
+      flatMap(eval(arg, caller, plain(input.value)), fun o ->
+        // in the body `x` is the whole argument, all its outputs, and `$x` one of them
+        let asFilter = Closure { name = name, params = [], body = arg, env = caller, recursive = false }
+        let bound =
+          { acc with
+              vars = Stdlib.Dict.set(acc.vars, name, o.value)
+              fns = Stdlib.Dict.set(acc.fns, name + "/0", asFilter) }
+        bindParams(rest, caller, input, bound, k))
+    else
+      let closure = Closure { name = param, params = [], body = arg, env = caller, recursive = false }
+      bindParams(rest, caller, input, { acc with fns = Stdlib.Dict.set(acc.fns, param + "/0", closure) }, k)
+
+
+let callNative(name: String, args: List<Jq.Parser.Ast>, env: Env, input: Out): Stream =
+  match (name, args) with
+  | ("empty", []) -> Stream.Done
+  | ("error", []) -> Stream.Failed(Signal.Raised(input.value))
+  | ("error", [msg]) -> flatMap(eval(msg, env, plain(input.value)), fun m -> Stream.Failed(Signal.Raised(m.value)))
+  | ("not", []) -> oneValue(Jq.Value.Value.Boolean(Stdlib.Bool.not(Jq.Value.truthy(input.value))))
+  | ("path", [f]) -> paths(f, env, input.value)
+  | ("paths", []) -> raise("unreachable")
+  | ("getpath", [p]) ->
+    flatMap(eval(p, env, plain(input.value)), fun po ->
+      match po.value with
+      | Array(steps) ->
+        let path =
+          Stdlib.List.fold(steps, input.path, fun (acc, step) -> extendPath(acc, step))
+        let found =
+          Jq.Natives.appliedError("getpath(" + Jq.Value.preview(po.value) + ")", input.value, Jq.Natives.getpath(input.value, steps))
+        match found with
+        | Ok(v) -> one(Out { value = v, path = path })
+        | Error(e) -> Stream.Failed(nativeError(e))
+      | other -> fromNative(Jq.Natives.cannotApply1("getpath", other, input.value), Option.None))
+  | ("_last", [g]) ->
+    lastThen(eval(g, env, input), Option.None, fun r ->
+      match r with
+      | Ok(Some(o)) -> one(o)
+      | Ok(None) -> Stream.Done
+      | Error(signal) -> Stream.Failed(signal))
+  | ("_range", [from, upto, by]) ->
+    product([from, upto, by], env, input, [], fun vals ->
+      match vals with
+      | [Number(f), Number(u), Number(b)] ->
+        range(Jq.Value.Value.Number(f), Jq.Value.Value.Number(u), Jq.Value.Value.Number(b))
+      | _ ->
+        let bad =
+          Stdlib.List.filter(vals, fun v -> match v with | Number(_) -> false | _ -> true)
+          |> Stdlib.List.head
+          |> Stdlib.Option.withDefault(Jq.Value.Value.Null)
+        raise("range cannot be applied to: " + Jq.Value.typePreview(bad)))
+  | ("input", []) ->
+    Stream.Ask(Question.NextInput, fun answer ->
+      match answer with
+      | Input(Some(v)) -> oneValue(v)
+      // gojq's word for it, which its `inputs` catches
+      | _ -> raise("break"))
+  | ("inputs", []) -> allInputs()
+  | ("debug", []) ->
+    let _ = Stdlib.printErrorLine("[\"DEBUG:\"," + Jq.Value.toJson(input.value) + "]")
+    one(input)
+  | ("debug", [msg]) ->
+    let printed =
+      flatMap(eval(msg, env, plain(input.value)), fun m ->
+        let _ = Stdlib.printErrorLine("[\"DEBUG:\"," + Jq.Value.toJson(m.value) + "]")
+        Stream.Done)
+    append(printed, fun _ -> one(input))
+  | ("stderr", []) ->
+    // a string goes out raw, as gojq writes it
+    let shown =
+      match input.value with
+      | Text(s) -> s
+      | other -> Jq.Value.toJson(other)
+    let _ = Stdlib.printError(shown)
+    one(input)
+  | ("modulemeta", []) ->
+    match input.value with
+    | Text(name) ->
+      let paths =
+        match Stdlib.Dict.get(env.vars, libraryPathsVar) with
+        | Some(Array(items)) -> Stdlib.List.filterMap(items, fun i -> match i with | Text(t) -> Option.Some(t) | _ -> Option.None)
+        | _ -> []
+      match Jq.Modules.meta(name, paths) with
+      | Ok(v) -> oneValue(v)
+      | Error(e) -> raise(e)
+    | other -> raise("modulemeta cannot be applied to: " + Jq.Value.typePreview(other))
+  | ("input_filename", []) ->
+    Stream.Ask(Question.CurrentFile, fun answer ->
+      match answer with
+      | File(Some(f)) -> oneValue(Jq.Value.Value.Text(f))
+      | _ -> oneValue(Jq.Value.Value.Null))
+  | ("input_line_number", []) -> oneValue(Jq.Value.int(0))
+  | ("builtins", []) ->
+    let library = Stdlib.Dict.keys(env.library)
+    let names = Stdlib.List.unique([...library, ...Jq.Natives.nativeNames])
+    oneValue(Jq.Value.Value.Array(Stdlib.List.map(names, fun n -> Jq.Value.Value.Text(n))))
+  | ("halt", []) -> Stream.Failed(Signal.Halted(0, Option.None))
+  | ("halt_error", []) -> Stream.Failed(Signal.Halted(5, Option.Some(input.value)))
+  | ("halt_error", [code]) ->
+    flatMap(eval(code, env, plain(input.value)), fun c ->
+      match c.value with
+      | Number(n) -> Stream.Failed(Signal.Halted(Jq.Value.toInt(n), Option.Some(input.value)))
+      | other -> raise("halt_error/1: number required"))
+  | ("now", []) ->
+    oneValue(Jq.Value.float(Stdlib.Int64.toFloat64(Stdlib.DateTime.toMilliseconds(Stdlib.DateTime.now())) / 1000.0))
+  | _ ->
+    product(args, env, input, [], fun values ->
+      match Jq.Extra.call(name, input.value, values) with
+      | Some(r) -> fromNative(r, Option.None)
+      | None ->
+        match Jq.Natives.call(name, input.value, values) with
+        | Some(r) -> fromNative(r, Option.None)
+        | None -> raise("function not defined: " + name + "/" + Stdlib.display(Stdlib.List.length(args))))
+
+
+/// from, from + by, ... while short of upto, with jq's + and ordering, so whole numbers stay
+/// exact past Int64
+/// `inputs`: each input there is, read one at a time
+let allInputs(): Stream =
+  Stream.Ask(Question.NextInput, fun answer ->
+    match answer with
+    | Input(Some(v)) -> Stream.Yield(plain(v), fun _ -> allInputs())
+    | _ -> Stream.Done)
+
+
+let range(from: Jq.Value.Value, upto: Jq.Value.Value, by: Jq.Value.Value): Stream =
+  let zero = Jq.Value.int(0)
+  let ascending = Jq.Value.compare(by, zero) > 0
+  let descending = Jq.Value.compare(by, zero) < 0
+  if (ascending && Jq.Value.compare(from, upto) < 0) || (descending && Jq.Value.compare(from, upto) > 0) then
+    match Jq.Natives.binop("+", from, by) with
+    | Ok(next) -> Stream.Yield(plain(from), fun _ -> range(next, upto, by))
+    | Error(e) -> Stream.Failed(nativeError(e))
+  else
+    Stream.Done

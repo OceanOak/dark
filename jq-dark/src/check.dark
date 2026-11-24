@@ -1,0 +1,166 @@
+// What gojq checks when it compiles a query, before any input is read: every function,
+// variable and label a query names is defined where it is used. A failure is a compile
+// error (exit 3), not a runtime one.
+
+type Scope =
+  { /// Variable names, without the `$`
+    vars: List<String>
+    /// Functions defined in the query, as name/arity
+    fns: List<String>
+    labels: List<String> }
+
+
+/// Functions the query may call besides its own: builtin.jq's, the natives, and the
+/// internal ones builtin.jq is written with
+let knownFunction(library: Dict<String, Jq.Parser.FnDef>, key: String): Bool =
+  Stdlib.Dict.containsKey(library, key)
+  || Stdlib.List.contains(Jq.Natives.nativeNames, key)
+  || Stdlib.List.contains(internalNames, key)
+
+
+val internalNames: List<String> =
+  [ "_captures/0", "_group_by/1", "_index/1", "_last/1", "_match/3", "_max_by/1", "_min_by/1",
+    "_range/3", "_slice/2", "_sort_by/1", "_unique_by/1", "ascii/0", "input_line_number/0" ]
+
+
+let fnKey(name: String, arity: Int64): String = name + "/" + Stdlib.display(arity)
+
+
+/// The variables a pattern binds
+let patternVars(p: Jq.Parser.Pattern): List<String> =
+  match p with
+  | PVar(name) -> [ name ]
+  | PArray(items) -> Stdlib.List.flatten(Stdlib.List.map(items, fun item -> patternVars(item)))
+  | PObject(entries) -> Stdlib.List.flatten(Stdlib.List.map(entries, fun ((_, item)) -> patternVars(item)))
+  | PAlso(name, inner) -> [ name, ...patternVars(inner) ]
+
+
+let withVars(scope: Scope, names: List<String>): Scope =
+  { scope with vars = [ ...names, ...scope.vars ] }
+
+
+/// The object keys inside a pattern, which are queries of their own
+let checkPattern(
+  p: Jq.Parser.Pattern,
+  scope: Scope,
+  library: Dict<String, Jq.Parser.FnDef>)
+  : Result<Unit, String> =
+  match p with
+  | PVar(_) -> Result.Ok(())
+  | PArray(items) -> checkAll(Stdlib.List.map(items, fun item -> fun _ -> checkPattern(item, scope, library)))
+  | PObject(entries) ->
+    checkAll(
+      Stdlib.List.map(entries, fun ((key, item)) ->
+        fun _ ->
+          let _ = check(key, scope, library)?
+          checkPattern(item, scope, library)))
+  | PAlso(_, inner) -> checkPattern(inner, scope, library)
+
+
+/// The first failure among checks run in order
+let checkAll(checks: List<Unit -> Result<Unit, String>>): Result<Unit, String> =
+  match checks with
+  | [] -> Result.Ok(())
+  | [first, ...rest] ->
+    match first(()) with
+    | Ok(_) -> checkAll(rest)
+    | err -> err
+
+
+let checkOptional(ast: Stdlib.Option.Option<Jq.Parser.Ast>, scope: Scope, library: Dict<String, Jq.Parser.FnDef>): Result<Unit, String> =
+  match ast with
+  | Some(a) -> check(a, scope, library)
+  | None -> Result.Ok(())
+
+
+let check(ast: Jq.Parser.Ast, scope: Scope, library: Dict<String, Jq.Parser.FnDef>): Result<Unit, String> =
+  let go = fun a -> fun _ -> check(a, scope, library)
+  match ast with
+  | Identity -> Result.Ok(())
+  | RecurseAll -> Result.Ok(())
+  | Literal(_) -> Result.Ok(())
+  | EmptyArray -> Result.Ok(())
+  | FormatAll(_) -> Result.Ok(())
+  | Field(target, _) -> check(target, scope, library)
+  | Index(target, key) -> checkAll([ go(target), go(key) ])
+  | Slice(target, from, upto) ->
+    checkAll(
+      [ go(target)
+        fun _ -> checkOptional(from, scope, library)
+        fun _ -> checkOptional(upto, scope, library) ])
+  | Iterate(target) -> check(target, scope, library)
+  | Try(body, handler) -> checkAll([ go(body), fun _ -> checkOptional(handler, scope, library) ])
+  | Interpolated(_, pieces) ->
+    checkAll(
+      Stdlib.List.map(pieces, fun piece ->
+        match piece with
+        | Lit(_) -> fun _ -> Result.Ok(())
+        | Expr(e) -> go(e)))
+  | ArrayOf(inner) -> check(inner, scope, library)
+  | ObjectOf(entries) -> checkAll(Stdlib.List.map(entries, fun ((k, v)) -> fun _ -> checkAll([ go(k), go(v) ])))
+  | Negate(inner) -> check(inner, scope, library)
+  | Pipe(left, right) -> checkAll([ go(left), go(right) ])
+  | Comma(left, right) -> checkAll([ go(left), go(right) ])
+  | Binary(_, left, right) -> checkAll([ go(left), go(right) ])
+  | And(left, right) -> checkAll([ go(left), go(right) ])
+  | Or(left, right) -> checkAll([ go(left), go(right) ])
+  | Alternative(left, right) -> checkAll([ go(left), go(right) ])
+  | Update(_, left, right) -> checkAll([ go(left), go(right) ])
+  | If(cond, thenBranch, elseBranch) ->
+    checkAll([ go(cond), go(thenBranch), fun _ -> checkOptional(elseBranch, scope, library) ])
+  | Reduce(source, patterns, init, step) ->
+    let inner = withVars(scope, Stdlib.List.flatten(Stdlib.List.map(patterns, fun p -> patternVars(p))))
+    checkAll(
+      [ go(source)
+        fun _ -> checkAll(Stdlib.List.map(patterns, fun p -> fun _ -> checkPattern(p, scope, library)))
+        go(init)
+        fun _ -> check(step, inner, library) ])
+  | Foreach(source, patterns, init, step, extract) ->
+    let inner = withVars(scope, Stdlib.List.flatten(Stdlib.List.map(patterns, fun p -> patternVars(p))))
+    checkAll(
+      [ go(source)
+        fun _ -> checkAll(Stdlib.List.map(patterns, fun p -> fun _ -> checkPattern(p, scope, library)))
+        go(init)
+        fun _ -> check(step, inner, library)
+        fun _ -> checkOptional(extract, inner, library) ])
+  | Bind(source, patterns, body) ->
+    // With ?//, every variable of every alternative is bound
+    let names = Stdlib.List.flatten(Stdlib.List.map(patterns, fun p -> patternVars(p)))
+    checkAll(
+      [ go(source)
+        fun _ -> checkAll(Stdlib.List.map(patterns, fun p -> fun _ -> checkPattern(p, scope, library)))
+        fun _ -> check(body, withVars(scope, names), library) ])
+  | Label(name, body) -> check(body, { scope with labels = [ name, ...scope.labels ] }, library)
+  | Break(name) ->
+    if Stdlib.List.contains(scope.labels, name) then Result.Ok(())
+    else Result.Error("label not defined: $" + name)
+  | Var(name) ->
+    if Stdlib.List.contains(scope.vars, name) || name == "ENV" || name == "__loc__" || name == Jq.Parser.entryKey then
+      Result.Ok(())
+    else Result.Error("variable not defined: $" + name)
+  | Call(name, args) ->
+    let key = fnKey(name, Stdlib.List.length(args))
+    if Stdlib.List.contains(scope.fns, key) || knownFunction(library, key) then
+      checkAll(Stdlib.List.map(args, fun a -> go(a)))
+    else
+      Result.Error("function not defined: " + key)
+  | Defs(defs, body) ->
+    let after = Stdlib.List.fold(defs, Result.Ok(scope), fun (acc, d) ->
+      match acc with
+      | Error(e) -> Result.Error(e)
+      | Ok(outer) ->
+        // A definition sees itself, so it can recurse, and its parameters
+        let own = { outer with fns = [ fnKey(d.name, Stdlib.List.length(d.params)), ...outer.fns ] }
+        let inner =
+          Stdlib.List.fold(d.params, own, fun (s, param) ->
+            if Stdlib.String.startsWith(param, "$") then
+              let bare = Stdlib.String.dropFirst(param, 1)
+              { s with vars = [ bare, ...s.vars ], fns = [ fnKey(bare, 0), ...s.fns ] }
+            else
+              { s with fns = [ fnKey(param, 0), ...s.fns ] })
+        match check(d.body, inner, library) with
+        | Ok(_) -> Result.Ok(own)
+        | Error(e) -> Result.Error(e))
+    match after with
+    | Ok(s) -> check(body, s, library)
+    | Error(e) -> Result.Error(e)

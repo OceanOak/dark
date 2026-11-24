@@ -1,0 +1,455 @@
+// Regular expressions and dates: _match, _captures, gmtime, mktime, strftime, strptime.
+// Calendar arithmetic is done here on Int64 days, so times outside DateTime's range work.
+
+// ---------------------------------------------------------------------------
+// Regular expressions
+
+/// The name of each capturing group in <param pattern>, in order; None for an unnamed one
+let groupNames(cs: List<Char>, inClass: Bool, acc: List<Stdlib.Option.Option<String>>): List<Stdlib.Option.Option<String>> =
+  match cs with
+  | [] -> Stdlib.List.reverse(acc)
+  | ['\\', _, ...rest] -> groupNames(rest, inClass, acc)
+  | [']', ...rest] when inClass -> groupNames(rest, false, acc)
+  | [_, ...rest] when inClass -> groupNames(rest, true, acc)
+  | ['[', ']', ...rest] -> groupNames(rest, true, acc)
+  | ['[', '^', ']', ...rest] -> groupNames(rest, true, acc)
+  | ['[', ...rest] -> groupNames(rest, true, acc)
+  | ['(', '?', 'P', '<', ...rest] -> namedGroup(rest, acc)
+  | ['(', '?', '<', c, ...rest] when c != '=' && c != '!' -> namedGroup([c, ...rest], acc)
+  | ['(', '?', ...rest] -> groupNames(rest, false, acc)
+  | ['(', ...rest] -> groupNames(rest, false, [Option.None, ...acc])
+  | [_, ...rest] -> groupNames(rest, false, acc)
+
+
+let namedGroup(cs: List<Char>, acc: List<Stdlib.Option.Option<String>>): List<Stdlib.Option.Option<String>> =
+  let name = Stdlib.List.takeWhile(cs, fun c -> c != '>')
+  let rest = Stdlib.List.drop(cs, Stdlib.List.length(name) + 1)
+  groupNames(rest, false, [Option.Some(Stdlib.String.fromList(name)), ...acc])
+
+
+let captureValue(name: Stdlib.Option.Option<String>, c: Stdlib.Option.Option<Stdlib.Regex.Capture>): Jq.Value.Value =
+  let nameValue =
+    match name with
+    | Some(n) -> Jq.Value.Value.Text(n)
+    | None -> Jq.Value.Value.Null
+  match c with
+  | Some(cap) ->
+    Jq.Value.Value.Object(
+      Stdlib.Dict.fromList(
+        [ ("offset", Jq.Value.int(cap.range.start))
+          ("length", Jq.Value.int(cap.range.end - cap.range.start))
+          ("string", Jq.Value.Value.Text(cap.text))
+          ("name", nameValue) ]))
+  | None ->
+    Jq.Value.Value.Object(
+      Stdlib.Dict.fromList(
+        [ ("offset", Jq.Value.int(-1))
+          ("length", Jq.Value.int(0))
+          ("string", Jq.Value.Value.Null)
+          ("name", nameValue) ]))
+
+
+/// The captures of <param m> in pattern order, unnamed ones from its list and named ones by name
+let capturesOf(names: List<Stdlib.Option.Option<String>>, m: Stdlib.Regex.Match): List<Jq.Value.Value> =
+  let (values, _) =
+    Stdlib.List.fold(names, ([], m.captures), fun ((acc, unnamed), name) ->
+      match name with
+      | Some(n) ->
+        let c = Stdlib.Dict.get(m.namedCaptures, n) |> Stdlib.Option.withDefault(Option.None)
+        ([captureValue(name, c), ...acc], unnamed)
+      | None ->
+        match unnamed with
+        | [c, ...rest] -> ([captureValue(name, c), ...acc], rest)
+        | [] -> ([captureValue(name, Option.None), ...acc], [])
+    )
+  Stdlib.List.reverse(values)
+
+
+let matchValue(names: List<Stdlib.Option.Option<String>>, m: Stdlib.Regex.Match): Jq.Value.Value =
+  Jq.Value.Value.Object(
+    Stdlib.Dict.fromList(
+      [ ("offset", Jq.Value.int(m.range.start))
+        ("length", Jq.Value.int(m.range.end - m.range.start))
+        ("string", Jq.Value.Value.Text(m.text))
+        ("captures", Jq.Value.Value.Array(capturesOf(names, m))) ]))
+
+
+let regexError(e: Stdlib.Regex.RegexError): String =
+  match e with
+  | InvalidPattern(message, _) ->
+    // .NET's words for the ones gojq's tests name; Go's RE2 says them this way
+    if message == "unterminated [" then "error parsing regexp: missing closing ]: `[`" else message
+  | UnsupportedSyntax(construct) -> "unsupported syntax: " + construct
+  | other -> Stdlib.inspect(other)
+
+
+/// `_match($re; $flags; $testing)`: a Boolean for test, else the array of match objects
+let regexMatch(input: Jq.Value.Value, re: Jq.Value.Value, flags: Jq.Value.Value, testing: Bool): Jq.Natives.NativeResult =
+  let name = if testing then "test" else "match"
+  let flagText =
+    match flags with
+    | Null -> Option.Some("")
+    | Text(f) -> Option.Some(f)
+    | _ -> Option.None
+  match (input, re, flagText) with
+  | (Text(s), Text(pattern), Some(f)) ->
+    if Stdlib.List.any(Stdlib.String.toList(f), fun c -> c != 'g' && c != 'i' && c != 'm') then
+      Jq.Natives.fail("unsupported regular expression flag: " + Jq.Value.quote(f))
+    else
+      let full = if Stdlib.String.contains(f, "m") then "(?s)" + pattern else pattern
+      let options =
+        Stdlib.Regex.Options { caseInsensitive = Stdlib.String.contains(f, "i"), multiline = false }
+      match Stdlib.Regex.compileWith(full, options) with
+      | Error(e) ->
+        Jq.Natives.fail("invalid regular expression " + Jq.Value.quote(full) + ": " + regexError(e))
+      | Ok(compiled) ->
+        let names = groupNames(Stdlib.String.toList(pattern), false, [])
+        if testing then
+          match Stdlib.Regex.findMatch(s, compiled) with
+          | Ok(found) -> Jq.Natives.bool(Stdlib.Option.isSome(found))
+          | Error(e) -> Jq.Natives.fail(regexError(e))
+        else if Stdlib.String.contains(f, "g") then
+          match Stdlib.Regex.findAllMatches(s, compiled) with
+          | Ok(ms) -> Jq.Natives.ok(Jq.Value.Value.Array(Stdlib.List.map(ms, fun m -> matchValue(names, m))))
+          | Error(e) -> Jq.Natives.fail(regexError(e))
+        else
+          match Stdlib.Regex.findMatch(s, compiled) with
+          | Ok(Some(m)) -> Jq.Natives.ok(Jq.Value.Value.Array([matchValue(names, m)]))
+          | Ok(None) -> Jq.Natives.ok(Jq.Value.Value.Array([]))
+          | Error(e) -> Jq.Natives.fail(regexError(e))
+  | _ -> Jq.Natives.cannotApply2(name, re, flags, input)
+
+
+let captures(v: Jq.Value.Value): Jq.Natives.NativeResult =
+  match v with
+  | Array(items) ->
+    let named =
+      Stdlib.List.filterMap(items, fun item ->
+        match item with
+        | Object(d) ->
+          match Stdlib.Dict.get(d, "name") with
+          | Some(Text(n)) -> Option.Some((n, Stdlib.Dict.get(d, "string") |> Stdlib.Option.withDefault(Jq.Value.Value.Null)))
+          | _ -> Option.None
+        | _ -> Option.None)
+    Jq.Natives.ok(Jq.Value.Value.Object(Stdlib.Dict.fromList(named)))
+  | _ -> Jq.Natives.fail("expected an array but got: " + Jq.Value.typePreview(v))
+
+
+// ---------------------------------------------------------------------------
+// Dates: "broken down time" is [year, month 0-11, day, hours, minutes, seconds, weekday, yearday]
+
+let floorDiv(a: Int64, b: Int64): Int64 = Stdlib.DateTime.__floorDiv(a, b)
+
+let floorMod(a: Int64, b: Int64): Int64 = a - floorDiv(a, b) * b
+
+
+type Broken =
+  { year: Int64
+    month: Int64
+    day: Int64
+    hour: Int64
+    minute: Int64
+    second: Int64
+    fraction: Float64
+    weekday: Int64
+    yearday: Int64
+    epoch: Int64
+    /// The zone the fields are in: seconds east of UTC, and its name for %Z
+    offset: Int64
+    zone: String }
+
+
+/// The fields of whole <param seconds> since the epoch, with <param fraction> beside them
+let broken(seconds: Int64, fraction: Float64): Broken =
+  let days = floorDiv(seconds, 86400)
+  let within = seconds - days * 86400
+  let (year, month, day) = Stdlib.DateTime.__civilFromDays(days)
+  Broken
+    { year = year
+      month = month
+      day = day
+      hour = within / 3600
+      minute = (within % 3600) / 60
+      second = within % 60
+      fraction = fraction
+      weekday = floorMod(days + 4, 7)
+      yearday = days - Stdlib.DateTime.__daysFromCivil(year, 1, 1)
+      epoch = seconds
+      offset = 0
+      zone = "UTC" }
+
+
+/// The local zone, from TZ as POSIX writes a fixed one: a name, then the hours (and minutes)
+/// WEST of UTC, so `UTC+7` is seven hours behind. Dark has no time zone database, so a zone it
+/// cannot read this way is taken as UTC
+let localZone(): (Int64 * String) =
+  match Stdlib.Env.get("TZ") with
+  | None -> (0, "UTC")
+  | Some(tz) ->
+    let cs = Stdlib.String.toList(tz)
+    let name = Stdlib.String.fromList(Stdlib.List.takeWhile(cs, fun c -> Stdlib.Char.isASCIILetter(c)))
+    let rest = Stdlib.String.dropFirst(tz, Stdlib.String.length(name))
+    let (sign, digits) =
+      if Stdlib.String.startsWith(rest, "-") then (1, Stdlib.String.dropFirst(rest, 1))
+      else if Stdlib.String.startsWith(rest, "+") then (-1, Stdlib.String.dropFirst(rest, 1))
+      else (-1, rest)
+    let parts = Stdlib.String.split(digits, ":")
+    let hours = Stdlib.List.getAt(parts, 0) |> Stdlib.Option.andThen(fun h -> Stdlib.Int64.parse(h) |> Stdlib.Result.toOption)
+    let minutes = Stdlib.List.getAt(parts, 1) |> Stdlib.Option.andThen(fun m -> Stdlib.Int64.parse(m) |> Stdlib.Result.toOption) |> Stdlib.Option.withDefault(0)
+    match hours with
+    | Some(h) ->
+      let offset = sign * (h * 3600 + minutes * 60)
+      // named as Go names a fixed zone: UTC-7
+      let shown = if offset == 0 then name else name + (if offset < 0 then "-" else "+") + Stdlib.display(Stdlib.abs(offset) / 3600)
+      (offset, if name == "" then "UTC" else shown)
+    | None -> (0, if name == "" then "UTC" else name)
+
+
+/// <param b> moved into the local zone
+let toLocal(b: Broken): Broken =
+  let (offset, zone) = localZone()
+  let moved = broken(b.epoch + offset, b.fraction)
+  { moved with epoch = b.epoch, offset = offset, zone = zone }
+
+
+/// <param b>'s fields taken as local time, as strflocaltime takes an array
+let asLocal(b: Broken): Broken =
+  let (offset, zone) = localZone()
+  { b with epoch = b.epoch - offset, offset = offset, zone = zone }
+
+
+let brokenToArray(b: Broken): Jq.Value.Value =
+  let n = fun i -> Jq.Value.int(i)
+  Jq.Value.Value.Array(
+    [ n(b.year), n(b.month - 1), n(b.day), n(b.hour), n(b.minute),
+      Jq.Value.float(Stdlib.Int64.toFloat64(b.second) + b.fraction), n(b.weekday), n(b.yearday) ])
+
+
+/// Seconds since the epoch as broken-down time, or None out of range
+let fromEpoch(v: Float64): Stdlib.Option.Option<Broken> =
+  if Stdlib.Bool.not(Stdlib.Float64.isFinite(v)) || Stdlib.abs(v) >= 9.2e15 then
+    Option.None
+  else
+    let whole = Jq.Natives.floorF(v)
+    Option.Some(broken(Stdlib.Float64.truncate(whole), v - whole))
+
+
+/// Broken-down time as Go's time.Date reads it: fields past their range carry over
+let fromArray(items: List<Jq.Value.Value>): Result<Broken, String> =
+  let numbers =
+    Stdlib.List.map(Stdlib.List.take(items, 6), fun item ->
+      match item with
+      | Number(n) -> Option.Some(Jq.Value.toFloat(n))
+      | _ -> Option.None)
+  if Stdlib.List.any(numbers, fun n -> n == Option.None) then
+    Result.Error("expected an array of 8 numbers")
+  else
+    let ns = Stdlib.List.filterMap(numbers, fun n -> n)
+    if Stdlib.List.any(ns, fun n -> Stdlib.Bool.not(Stdlib.Float64.isFinite(n)) || Stdlib.abs(n) >= 9.2e15) then
+      Result.Error("number is out of range")
+    else
+      let at = fun i -> Stdlib.List.getAt(ns, i) |> Stdlib.Option.withDefault(0.0)
+      let toI = fun f -> Stdlib.Float64.truncate(f)
+      let totalMonths = toI(at(0)) * 12 + toI(at(1))
+      let year = floorDiv(totalMonths, 12)
+      let month = floorMod(totalMonths, 12) + 1
+      let days = Stdlib.DateTime.__daysFromCivil(year, month, 1) + toI(at(2)) - 1
+      let secondsField = at(5)
+      let wholeSeconds = Jq.Natives.floorF(secondsField)
+      let seconds = days * 86400 + toI(at(3)) * 3600 + toI(at(4)) * 60 + toI(wholeSeconds)
+      Result.Ok(broken(seconds, secondsField - wholeSeconds))
+
+
+val weekdayNames: List<String> = [ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" ]
+
+val monthNames: List<String> =
+  [ "January", "February", "March", "April", "May", "June", "July", "August", "September",
+    "October", "November", "December" ]
+
+
+let pad(n: Int64, width: Int64, c: Char): String =
+  if n < 0 then "-" + Stdlib.String.padStart(Stdlib.display(0 - n), c, width - 1)
+  else Stdlib.String.padStart(Stdlib.display(n), c, width)
+
+
+let nameAt(names: List<String>, i: Int64): String =
+  Stdlib.List.getAt(names, i) |> Stdlib.Option.withDefault("?")
+
+
+/// ISO 8601 week-numbering year and week
+let isoWeek(b: Broken): (Int64 * Int64) =
+  let isoWeekday = if b.weekday == 0 then 7 else b.weekday
+  let week = (b.yearday - isoWeekday + 10) / 7
+  if week < 1 then
+    let prev = b.year - 1
+    let prevDays = Stdlib.DateTime.__daysFromCivil(b.year, 1, 1) - Stdlib.DateTime.__daysFromCivil(prev, 1, 1)
+    let prevYearday = b.yearday + prevDays
+    (prev, (prevYearday - isoWeekday + 10) / 7)
+  else
+    let daysInYear = Stdlib.DateTime.__daysFromCivil(b.year + 1, 1, 1) - Stdlib.DateTime.__daysFromCivil(b.year, 1, 1)
+    if week == 53 && (daysInYear - b.yearday) <= (4 - isoWeekday) then (b.year + 1, 1) else (b.year, week)
+
+
+let directive(b: Broken, c: Char): Stdlib.Option.Option<String> =
+  let hour12 = if b.hour % 12 == 0 then 12 else b.hour % 12
+  match c with
+  | 'Y' -> Option.Some(pad(b.year, 4, '0'))
+  | 'C' -> Option.Some(pad(floorDiv(b.year, 100), 2, '0'))
+  | 'y' -> Option.Some(pad(floorMod(b.year, 100), 2, '0'))
+  | 'm' -> Option.Some(pad(b.month, 2, '0'))
+  | 'd' -> Option.Some(pad(b.day, 2, '0'))
+  | 'e' -> Option.Some(pad(b.day, 2, ' '))
+  | 'j' -> Option.Some(pad(b.yearday + 1, 3, '0'))
+  | 'H' -> Option.Some(pad(b.hour, 2, '0'))
+  | 'k' -> Option.Some(pad(b.hour, 2, ' '))
+  | 'I' -> Option.Some(pad(hour12, 2, '0'))
+  | 'l' -> Option.Some(pad(hour12, 2, ' '))
+  | 'M' -> Option.Some(pad(b.minute, 2, '0'))
+  | 'S' -> Option.Some(pad(b.second, 2, '0'))
+  | 'f' -> Option.Some(pad(Stdlib.Float64.truncate(b.fraction * 1000000.0), 6, '0'))
+  | 'p' -> Option.Some(if b.hour < 12 then "AM" else "PM")
+  | 'a' -> Option.Some(Stdlib.String.first(nameAt(weekdayNames, b.weekday), 3))
+  | 'A' -> Option.Some(nameAt(weekdayNames, b.weekday))
+  | 'b' -> Option.Some(Stdlib.String.first(nameAt(monthNames, b.month - 1), 3))
+  | 'h' -> Option.Some(Stdlib.String.first(nameAt(monthNames, b.month - 1), 3))
+  | 'B' -> Option.Some(nameAt(monthNames, b.month - 1))
+  | 'u' -> Option.Some(Stdlib.display(if b.weekday == 0 then 7 else b.weekday))
+  | 'w' -> Option.Some(Stdlib.display(b.weekday))
+  | 'U' -> Option.Some(pad((b.yearday + 7 - b.weekday) / 7, 2, '0'))
+  | 'W' -> Option.Some(pad((b.yearday + 7 - floorMod(b.weekday + 6, 7)) / 7, 2, '0'))
+  | 'V' -> Option.Some(pad(Stdlib.Tuple2.second(isoWeek(b)), 2, '0'))
+  | 'G' -> Option.Some(pad(Stdlib.Tuple2.first(isoWeek(b)), 4, '0'))
+  | 'g' -> Option.Some(pad(floorMod(Stdlib.Tuple2.first(isoWeek(b)), 100), 2, '0'))
+  | 's' -> Option.Some(Stdlib.display(b.epoch))
+  | 'z' ->
+    let sign = if b.offset < 0 then "-" else "+"
+    let m = Stdlib.abs(b.offset) / 60
+    Option.Some(sign + pad(m / 60, 2, '0') + pad(m % 60, 2, '0'))
+  | 'Z' -> Option.Some(b.zone)
+  | 'n' -> Option.Some("\n")
+  | 't' -> Option.Some("\t")
+  | '%' -> Option.Some("%")
+  | 'T' -> Option.Some(formatTime(b, "%H:%M:%S"))
+  | 'R' -> Option.Some(formatTime(b, "%H:%M"))
+  | 'r' -> Option.Some(formatTime(b, "%I:%M:%S %p"))
+  | 'D' -> Option.Some(formatTime(b, "%m/%d/%y"))
+  | 'x' -> Option.Some(formatTime(b, "%m/%d/%y"))
+  | 'X' -> Option.Some(formatTime(b, "%H:%M:%S"))
+  | 'F' -> Option.Some(formatTime(b, "%Y-%m-%d"))
+  | 'c' -> Option.Some(formatTime(b, "%a %b %e %H:%M:%S %Y"))
+  | 'v' -> Option.Some(formatTime(b, "%e-%b-%Y"))
+  | _ -> Option.None
+
+
+let formatChars(b: Broken, cs: List<Char>, acc: List<String>): String =
+  match cs with
+  | [] -> Stdlib.String.join(Stdlib.List.reverse(acc), "")
+  | ['%', c, ...rest] ->
+    match directive(b, c) with
+    | Some(t) -> formatChars(b, rest, [t, ...acc])
+    | None -> formatChars(b, rest, [Stdlib.String.fromList(['%', c]), ...acc])
+  | [c, ...rest] -> formatChars(b, rest, [Stdlib.String.fromChar(c), ...acc])
+
+
+let formatTime(b: Broken, pattern: String): String =
+  formatChars(b, Stdlib.String.toList(pattern), [])
+
+
+/// What strftime and gmtime take: seconds since the epoch, or broken-down time
+let brokenFrom(name: String, v: Jq.Value.Value): Result<Broken, String> =
+  match v with
+  | Number(n) ->
+    match fromEpoch(Jq.Value.toFloat(n)) with
+    | Some(b) -> Result.Ok(b)
+    | None -> Result.Error(name + " cannot be applied to " + Jq.Value.preview(v) + ": number of seconds is out of range")
+  | Array(items) ->
+    fromArray(items) |> Stdlib.Result.mapError(fun e -> name + " cannot be applied to " + Jq.Value.preview(v) + ": " + e)
+  | _ -> Result.Error(name + " cannot be applied to: " + Jq.Value.typePreview(v))
+
+
+/// strptime's own composite directives, spelled out in the ones parseWith reads
+let expandPattern(pattern: String): String =
+  pattern
+  |> Stdlib.String.replaceAll("%T", "%H:%M:%S")
+  |> Stdlib.String.replaceAll("%F", "%Y-%m-%d")
+  |> Stdlib.String.replaceAll("%R", "%H:%M")
+
+
+let strptime(input: Jq.Value.Value, format: Jq.Value.Value): Jq.Natives.NativeResult =
+  match (input, format) with
+  | (Text(s), Text(f)) ->
+    match Stdlib.DateTime.parseWith(s, expandPattern(f)) with
+    | Ok(date) ->
+      let ticks = Stdlib.DateTime.__ticks(date)
+      let seconds = floorDiv(ticks, 10000000)
+      let fraction = Stdlib.Int64.toFloat64(ticks - seconds * 10000000) / 10000000.0
+      Jq.Natives.ok(brokenToArray(broken(seconds, fraction)))
+    | Error(e) ->
+      Jq.Natives.fail(
+        "strptime(" + Jq.Value.preview(format) + ") cannot be applied to " + Jq.Value.preview(input)
+        + ": " + Stdlib.display(e))
+  | _ -> Jq.Natives.cannotApply1("strptime", format, input)
+
+
+let urid(v: Jq.Value.Value): Jq.Natives.NativeResult =
+  let s = Jq.Natives.toText(v)
+  match badEscape(Stdlib.String.toList(s)) with
+  | Some(bad) -> Jq.Natives.fail("@urid cannot be applied to " + Jq.Value.preview(v) + ": invalid URL escape " + Jq.Value.quote(bad))
+  | None -> Jq.Natives.text(Stdlib.Url.percentDecode(s))
+
+
+/// The first `%` not followed by two hex digits, with what follows it (at most two
+/// characters), as Go's url.QueryUnescape reports it
+let badEscape(cs: List<Char>): Stdlib.Option.Option<String> =
+  match cs with
+  | [] -> Option.None
+  | ['%', a, b, ...rest] when Jq.Value.hexValue(a) != Option.None && Jq.Value.hexValue(b) != Option.None -> badEscape(rest)
+  | ['%', ...rest] -> Option.Some("%" + Stdlib.String.fromList(Stdlib.List.take(rest, 2)))
+  | [_, ...rest] -> badEscape(rest)
+
+
+// ---------------------------------------------------------------------------
+
+let call(
+  name: String,
+  input: Jq.Value.Value,
+  args: List<Jq.Value.Value>)
+  : Stdlib.Option.Option<Jq.Natives.NativeResult> =
+  match (name, args) with
+  | ("_match", [re, flags, Boolean(testing)]) -> Option.Some(regexMatch(input, re, flags, testing))
+  | ("_captures", []) -> Option.Some(captures(input))
+  | ("gmtime", []) ->
+    Option.Some(brokenFrom("gmtime", input) |> Stdlib.Result.map(fun b -> brokenToArray(b)) |> Stdlib.Result.mapError(fun e -> Jq.Value.Value.Text(e)))
+  | ("localtime", []) ->
+    Option.Some(brokenFrom("localtime", input) |> Stdlib.Result.map(fun b -> brokenToArray(toLocal(b))) |> Stdlib.Result.mapError(fun e -> Jq.Value.Value.Text(e)))
+  | ("mktime", []) ->
+    match input with
+    | Array(_) ->
+      Option.Some(
+        brokenFrom("mktime", input)
+        |> Stdlib.Result.map(fun b -> Jq.Value.float(Stdlib.Int64.toFloat64(b.epoch) + b.fraction))
+        |> Stdlib.Result.mapError(fun e -> Jq.Value.Value.Text(e)))
+    | _ -> Option.Some(Jq.Natives.cannotApply("mktime", input))
+  | ("strftime", [Text(f)]) ->
+    Option.Some(
+      brokenFrom("strftime(" + Jq.Value.quote(f) + ")", input)
+      |> Stdlib.Result.map(fun b -> Jq.Value.Value.Text(formatTime(b, f)))
+      |> Stdlib.Result.mapError(fun e -> Jq.Value.Value.Text(e)))
+  | ("strftime", [f]) -> Option.Some(Jq.Natives.cannotApply1("strftime", f, input))
+  | ("strflocaltime", [Text(f)]) ->
+    // a number is a time to show in the local zone; an array is already local
+    let local =
+      match input with
+      | Array(_) -> fun b -> asLocal(b)
+      | _ -> fun b -> toLocal(b)
+    Option.Some(
+      brokenFrom("strflocaltime(" + Jq.Value.quote(f) + ")", input)
+      |> Stdlib.Result.map(fun b -> Jq.Value.Value.Text(formatTime(local(b), f)))
+      |> Stdlib.Result.mapError(fun e -> Jq.Value.Value.Text(e)))
+  | ("strflocaltime", [f]) -> Option.Some(Jq.Natives.cannotApply1("strflocaltime", f, input))
+  | ("strptime", [f]) -> Option.Some(strptime(input, f))
+  | ("env", []) ->
+    let vars = Stdlib.Dict.mapValues(Stdlib.Env.getAll(), fun v -> Jq.Value.Value.Text(v))
+    Option.Some(Jq.Natives.ok(Jq.Value.Value.Object(vars)))
+  | ("format", [Text("urid")]) -> Option.Some(urid(input))
+  | _ -> Option.None

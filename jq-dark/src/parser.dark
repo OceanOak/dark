@@ -1,0 +1,883 @@
+// jq's grammar, by recursive descent. Precedence, loosest first:
+//   |  (right)   ,   //  (right)   = |= += -= *= /= %= //=  (none)
+//   or   and   == != < <= > >=  (none)   + -   * / %
+// then postfix terms. `def`, `label` and `term as $x |` take the rest of the pipe.
+
+type Pattern =
+  | PVar(String)
+  | PArray(List<Pattern>)
+  | PObject(List<(Ast * Pattern)>)
+  /// `$name: pattern`: binds the value to $name and destructures it too
+  | PAlso(String, Pattern)
+
+type FnDef =
+  { name: String
+    /// Value parameters keep their `$`
+    params: List<String>
+    body: Ast }
+
+type StrPiece =
+  | Lit(String)
+  | Expr(Ast)
+
+type Ast =
+  | Identity
+  | RecurseAll
+  | Field(Ast, String)
+  | Index(Ast, Ast)
+  | Slice(Ast, Option<Ast>, Option<Ast>)
+  | Iterate(Ast)
+  | Try(Ast, Option<Ast>)
+  | Literal(Jq.Value.Value)
+  | Interpolated(Option<String>, List<StrPiece>)
+  | FormatAll(String)
+  | ArrayOf(Ast)
+  | EmptyArray
+  | ObjectOf(List<(Ast * Ast)>)
+  | Negate(Ast)
+  | Pipe(Ast, Ast)
+  | Comma(Ast, Ast)
+  | Binary(String, Ast, Ast)
+  | And(Ast, Ast)
+  | Or(Ast, Ast)
+  | Alternative(Ast, Ast)
+  | Update(String, Ast, Ast)
+  | If(Ast, Ast, Option<Ast>)
+  /// The patterns are alternatives (`?//`), tried in turn
+  | Reduce(Ast, List<Pattern>, Ast, Ast)
+  | Foreach(Ast, List<Pattern>, Ast, Ast, Option<Ast>)
+  | Bind(Ast, List<Pattern>, Ast)
+  | Label(String, Ast)
+  | Break(String)
+  | Var(String)
+  | Call(String, List<Ast>)
+  | Defs(List<FnDef>, Ast)
+
+
+/// Where a parse error is
+type ErrorAt =
+  /// How many tokens were left, counting the End token, when it was found
+  | TokensLeft(Int64)
+  /// Its offset in the source
+  | Offset(Int64)
+
+
+type ParseError =
+  { message: String
+    at: ErrorAt }
+
+
+type Parsed<'a> = Result<('a * List<Jq.Lexer.Token>), ParseError>
+
+
+/// <param e> with its place given as an offset in the source, from the offsets of the
+/// tokens it was found among
+let locate(e: ParseError, tokens: List<Jq.Lexer.Token>, offsets: List<Int64>): ParseError =
+  match e.at with
+  | Offset(_) -> e
+  | TokensLeft(n) ->
+    let index = Stdlib.List.length(tokens) - n
+    let offset = Stdlib.List.getAt(offsets, index) |> Stdlib.Option.withDefault(0)
+    { e with at = ErrorAt.Offset(offset) }
+
+
+let peek(ts: List<Jq.Lexer.Token>): Jq.Lexer.Token =
+  match ts with
+  | [t, ..._] -> t
+  | [] -> Jq.Lexer.Token.End
+
+
+let advance(ts: List<Jq.Lexer.Token>): List<Jq.Lexer.Token> =
+  match ts with
+  | [_, ...rest] -> rest
+  | [] -> []
+
+
+let describe(t: Jq.Lexer.Token): String =
+  match t with
+  | Dot -> "\".\""
+  | DotDot -> "\"..\""
+  | FieldTok(n) -> $"\".{n}\""
+  | Ident(n) -> $"\"{n}\""
+  | VarTok(n) -> $"\"${n}\""
+  | FormatTok(n) -> $"\"@{n}\""
+  | NumberTok(n) -> $"\"{Jq.Value.numText(n)}\""
+  | StringTok(_) -> "string"
+  | Punct(p) -> $"\"{p}\""
+  | End -> "EOF"
+
+
+let unexpected(ts: List<Jq.Lexer.Token>): ParseError =
+  let message =
+    match peek(ts) with
+    | End -> "unexpected EOF"
+    | t -> $"unexpected token {describe(t)}"
+  ParseError { message = message, at = ErrorAt.TokensLeft(Stdlib.List.length(ts)) }
+
+
+let isPunct(ts: List<Jq.Lexer.Token>, p: String): Bool =
+  match peek(ts) with
+  | Punct(q) -> q == p
+  | _ -> false
+
+
+let isKeyword(ts: List<Jq.Lexer.Token>, k: String): Bool =
+  match peek(ts) with
+  | Ident(q) -> q == k
+  | _ -> false
+
+
+let expectPunct(ts: List<Jq.Lexer.Token>, p: String): Result<List<Jq.Lexer.Token>, ParseError> =
+  if isPunct(ts, p) then Result.Ok(advance(ts)) else Result.Error(unexpected(ts))
+
+
+let expectKeyword(ts: List<Jq.Lexer.Token>, k: String): Result<List<Jq.Lexer.Token>, ParseError> =
+  if isKeyword(ts, k) then Result.Ok(advance(ts)) else Result.Error(unexpected(ts))
+
+
+val keywords: List<String> =
+  [ "def", "if", "then", "elif", "else", "end", "as", "reduce", "foreach", "try", "catch",
+    "label", "import", "include", "and", "or", "__loc__" ]
+
+
+// ---------------------------------------------------------------------------
+// Pipe level
+
+let parsePipe(ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  if isKeyword(ts, "def") then
+    let (defs, rest) = parseDefs(ts, [])?
+    let (body, after) = parsePipe(rest)?
+    Result.Ok((Ast.Defs(defs, body), after))
+  else if isKeyword(ts, "label") then
+    match peek(advance(ts)) with
+    | VarTok(name) ->
+      let afterBar = expectPunct(advance(advance(ts)), "|")?
+      let (body, after) = parsePipe(afterBar)?
+      Result.Ok((Ast.Label(name, body), after))
+    | _ -> Result.Error(unexpected(advance(ts)))
+  else
+    let (lhs, rest) = parseComma(ts)?
+    if isPunct(rest, "|") then
+      let (rhs, after) = parsePipe(advance(rest))?
+      Result.Ok((Ast.Pipe(lhs, rhs), after))
+    else
+      Result.Ok((lhs, rest))
+
+
+/// One or more `def`s in a row
+let parseDefs(ts: List<Jq.Lexer.Token>, acc: List<FnDef>): Parsed<List<FnDef>> =
+  if isKeyword(ts, "def") then
+    let (def, rest) = parseDef(advance(ts))?
+    parseDefs(rest, [def, ...acc])
+  else
+    Result.Ok((Stdlib.List.reverse(acc), ts))
+
+
+/// A def after the `def` keyword, through its closing `;`
+let parseDef(ts: List<Jq.Lexer.Token>): Parsed<FnDef> =
+  match peek(ts) with
+  | Ident(name) when Stdlib.Bool.not(Stdlib.List.contains(keywords, name)) ->
+    let rest = advance(ts)
+    let (params, afterParams) =
+      if isPunct(rest, "(") then parseParams(advance(rest), [])? else ([], rest)
+    let afterColon = expectPunct(afterParams, ":")?
+    let (body, afterBody) = parsePipe(afterColon)?
+    let afterSemi = expectPunct(afterBody, ";")?
+    Result.Ok((FnDef { name = name, params = params, body = body }, afterSemi))
+  | _ -> Result.Error(unexpected(ts))
+
+
+let parseParam(ts: List<Jq.Lexer.Token>): Parsed<String> =
+  match peek(ts) with
+  | Ident(n) -> Result.Ok((n, advance(ts)))
+  | VarTok(n) -> Result.Ok(("$" + n, advance(ts)))
+  | _ -> Result.Error(unexpected(ts))
+
+
+let parseParams(ts: List<Jq.Lexer.Token>, acc: List<String>): Parsed<List<String>> =
+  let (param, rest) = parseParam(ts)?
+  let params = [param, ...acc]
+  if isPunct(rest, ";") then parseParams(advance(rest), params)
+  else
+    let after = expectPunct(rest, ")")?
+    Result.Ok((Stdlib.List.reverse(params), after))
+
+
+// ---------------------------------------------------------------------------
+// Binary operators
+
+let parseComma(ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  let (first, rest) = parseAltBind(ts)?
+  parseCommaRest(first, rest)
+
+
+/// An expression, and `expr as $x | rest`: as binds all of `1 + 2` in `1 + 2 as $x`
+let parseAltBind(ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  let (expr, rest) = parseAlt(ts)?
+  if isKeyword(rest, "as") then
+    let (patterns, afterPatterns) = parsePatterns(advance(rest), [])?
+    let afterBar = expectPunct(afterPatterns, "|")?
+    let (body, afterBody) = parsePipe(afterBar)?
+    Result.Ok((Ast.Bind(expr, patterns, body), afterBody))
+  else
+    Result.Ok((expr, rest))
+
+
+let parseCommaRest(lhs: Ast, ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  if isPunct(ts, ",") then
+    let (rhs, rest) = parseAltBind(advance(ts))?
+    parseCommaRest(Ast.Comma(lhs, rhs), rest)
+  else
+    Result.Ok((lhs, ts))
+
+
+let parseAlt(ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  let (lhs, rest) = parseUpdate(ts)?
+  if isPunct(rest, "//") then
+    let (rhs, after) = parseAlt(advance(rest))?
+    Result.Ok((Ast.Alternative(lhs, rhs), after))
+  else
+    Result.Ok((lhs, rest))
+
+
+val updateOps: List<String> = [ "=", "|=", "+=", "-=", "*=", "/=", "%=", "//=" ]
+
+
+let parseUpdate(ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  let (lhs, rest) = parseOr(ts)?
+  match peek(rest) with
+  | Punct(op) when Stdlib.List.contains(updateOps, op) ->
+    // the right side binds as `//` does, so `.a = 1 // 2` sets .a to 1 // 2
+    let (rhs, after) = parseAltNoUpdate(advance(rest))?
+    match peek(after) with
+    | Punct(op2) when Stdlib.List.contains(updateOps, op2) -> Result.Error(unexpected(after))
+    | _ -> Result.Ok((Ast.Update(op, lhs, rhs), after))
+  | _ -> Result.Ok((lhs, rest))
+
+
+/// `//` over or-expressions, for the right side of an update
+let parseAltNoUpdate(ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  let (lhs, rest) = parseOr(ts)?
+  if isPunct(rest, "//") then
+    let (rhs, after) = parseAltNoUpdate(advance(rest))?
+    Result.Ok((Ast.Alternative(lhs, rhs), after))
+  else
+    Result.Ok((lhs, rest))
+
+
+let parseOr(ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  let (first, rest) = parseAnd(ts)?
+  parseOrRest(first, rest)
+
+
+let parseOrRest(lhs: Ast, ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  if isKeyword(ts, "or") then
+    let (rhs, rest) = parseAnd(advance(ts))?
+    parseOrRest(Ast.Or(lhs, rhs), rest)
+  else
+    Result.Ok((lhs, ts))
+
+
+let parseAnd(ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  let (first, rest) = parseCompare(ts)?
+  parseAndRest(first, rest)
+
+
+let parseAndRest(lhs: Ast, ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  if isKeyword(ts, "and") then
+    let (rhs, rest) = parseCompare(advance(ts))?
+    parseAndRest(Ast.And(lhs, rhs), rest)
+  else
+    Result.Ok((lhs, ts))
+
+
+val compareOps: List<String> = [ "==", "!=", "<", "<=", ">", ">=" ]
+
+
+let parseCompare(ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  let (lhs, rest) = parseAdditive(ts)?
+  match peek(rest) with
+  | Punct(op) when Stdlib.List.contains(compareOps, op) ->
+    let (rhs, after) = parseAdditive(advance(rest))?
+    match peek(after) with
+    | Punct(op2) when Stdlib.List.contains(compareOps, op2) -> Result.Error(unexpected(after))
+    | _ -> Result.Ok((Ast.Binary(op, lhs, rhs), after))
+  | _ -> Result.Ok((lhs, rest))
+
+
+let parseAdditive(ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  let (first, rest) = parseMultiplicative(ts)?
+  parseAdditiveRest(first, rest)
+
+
+let parseAdditiveRest(lhs: Ast, ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  match peek(ts) with
+  | Punct(op) when op == "+" || op == "-" ->
+    let (rhs, rest) = parseMultiplicative(advance(ts))?
+    parseAdditiveRest(Ast.Binary(op, lhs, rhs), rest)
+  | _ -> Result.Ok((lhs, ts))
+
+
+let parseMultiplicative(ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  let (first, rest) = parsePostfix(ts)?
+  parseMultiplicativeRest(first, rest)
+
+
+let parseMultiplicativeRest(lhs: Ast, ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  match peek(ts) with
+  | Punct(op) when op == "*" || op == "/" || op == "%" ->
+    let (rhs, rest) = parsePostfix(advance(ts))?
+    parseMultiplicativeRest(Ast.Binary(op, lhs, rhs), rest)
+  | _ -> Result.Ok((lhs, ts))
+
+
+// ---------------------------------------------------------------------------
+// Terms
+
+/// A term and its suffixes
+let parsePostfix(ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  let (term, rest) = parseTerm(ts)?
+  parseSuffixes(term, rest)
+
+
+let parseSuffixes(term: Ast, ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  match peek(ts) with
+  | FieldTok(name) -> parseSuffixes(Ast.Field(term, name), advance(ts))
+  | Dot ->
+    match peek(advance(ts)) with
+    | StringTok(parts) ->
+      let key = stringAst(Option.None, parts)?
+      parseSuffixes(Ast.Index(term, key), advance(advance(ts)))
+    | Punct("[") ->
+      let (indexed, rest) = parseBracket(term, advance(advance(ts)))?
+      parseSuffixes(indexed, rest)
+    | _ -> Result.Error(unexpected(advance(ts)))
+  | Punct("[") ->
+    let (indexed, rest) = parseBracket(term, advance(ts))?
+    parseSuffixes(indexed, rest)
+  | Punct("?") -> parseSuffixes(optional(term), advance(ts))
+  // `?//` is one token only between destructuring patterns; after a term it is `?` then `//`
+  | Punct("?//") -> parseSuffixes(optional(term), [Jq.Lexer.Token.Punct("//"), ...advance(ts)])
+  | _ -> Result.Ok((term, ts))
+
+
+/// `term?`: as gojq compiles it, only the last suffix is tried, after the rest has run, so
+/// `.[].a?` keeps iterating past an element without `.a`. A term with no suffix is tried whole
+let optional(term: Ast): Ast =
+  let tried = fun step -> Ast.Try(step, Option.None)
+  match term with
+  | Field(target, name) -> Ast.Pipe(target, tried(Ast.Field(Ast.Identity, name)))
+  | Index(target, key) -> Ast.Pipe(target, tried(Ast.Index(Ast.Identity, key)))
+  | Slice(target, from, upto) -> Ast.Pipe(target, tried(Ast.Slice(Ast.Identity, from, upto)))
+  | Iterate(target) -> Ast.Pipe(target, tried(Ast.Iterate(Ast.Identity)))
+  | _ -> tried(term)
+
+
+/// What follows `[` after a term: `]`, `e]`, `e:]`, `:e]` or `e:e]`
+let parseBracket(term: Ast, ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  if isPunct(ts, "]") then
+    Result.Ok((Ast.Iterate(term), advance(ts)))
+  else if isPunct(ts, ":") then
+    let (upper, rest) = parsePipe(advance(ts))?
+    let after = expectPunct(rest, "]")?
+    Result.Ok((Ast.Slice(term, Option.None, Option.Some(upper)), after))
+  else
+    let (index, rest) = parsePipe(ts)?
+    if isPunct(rest, ":") then
+      if isPunct(advance(rest), "]") then
+        Result.Ok((Ast.Slice(term, Option.Some(index), Option.None), advance(advance(rest))))
+      else
+        let (upper, afterUpper) = parsePipe(advance(rest))?
+        let after = expectPunct(afterUpper, "]")?
+        Result.Ok((Ast.Slice(term, Option.Some(index), Option.Some(upper)), after))
+    else
+      let after = expectPunct(rest, "]")?
+      Result.Ok((Ast.Index(term, index), after))
+
+
+/// A string literal's AST: a plain literal when nothing is interpolated and no format applies
+let stringAst(format: Option<String>, parts: List<Jq.Lexer.StrPart>): Result<Ast, ParseError> =
+  let pieces =
+    Stdlib.List.map(parts, fun part ->
+      match part with
+      | Chunk(text) -> Result.Ok(StrPiece.Lit(text))
+      | Interp(tokens, offsets) ->
+        // placed now, while the interpolation's own token offsets are at hand. Its End is
+        // the `)` that closes it, which is what gojq names
+        let place = fun e ->
+          let named =
+            if e.at == ErrorAt.TokensLeft(1) then { e with message = "unexpected token \")\"" } else e
+          locate(named, tokens, offsets)
+        match parsePipe(tokens) with
+        | Ok((ast, rest)) ->
+          match peek(rest) with
+          | End -> Result.Ok(StrPiece.Expr(ast))
+          | _ -> Result.Error(place(unexpected(rest)))
+        | Error(e) -> Result.Error(place(e)))
+  let firstError =
+    Stdlib.List.filterMap(pieces, fun p ->
+      match p with
+      | Error(e) -> Option.Some(e)
+      | Ok(_) -> Option.None)
+  match firstError with
+  | [e, ..._] -> Result.Error(e)
+  | [] ->
+    let ok =
+      Stdlib.List.filterMap(pieces, fun p ->
+        match p with
+        | Ok(x) -> Option.Some(x)
+        | Error(_) -> Option.None)
+    match (format, ok) with
+    | (None, []) -> Result.Ok(Ast.Literal(Jq.Value.Value.Text("")))
+    | (None, [Lit(text)]) -> Result.Ok(Ast.Literal(Jq.Value.Value.Text(text)))
+    | _ -> Result.Ok(Ast.Interpolated(format, ok))
+
+
+let parseTerm(ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  match peek(ts) with
+  | Dot ->
+    match peek(advance(ts)) with
+    | StringTok(parts) ->
+      let key = stringAst(Option.None, parts)?
+      Result.Ok((Ast.Index(Ast.Identity, key), advance(advance(ts))))
+    | _ -> Result.Ok((Ast.Identity, advance(ts)))
+  | DotDot -> Result.Ok((Ast.RecurseAll, advance(ts)))
+  | FieldTok(name) -> Result.Ok((Ast.Field(Ast.Identity, name), advance(ts)))
+  | NumberTok(n) -> Result.Ok((Ast.Literal(Jq.Value.Value.Number(n)), advance(ts)))
+  | StringTok(parts) ->
+    let ast = stringAst(Option.None, parts)?
+    Result.Ok((ast, advance(ts)))
+  | FormatTok(name) ->
+    match peek(advance(ts)) with
+    | StringTok(parts) ->
+      let ast = stringAst(Option.Some(name), parts)?
+      Result.Ok((ast, advance(advance(ts))))
+    | _ -> Result.Ok((Ast.FormatAll(name), advance(ts)))
+  | VarTok("__loc__") ->
+    let loc =
+      Stdlib.Dict.fromList(
+        [ ("file", Jq.Value.Value.Text("<stdin>")), ("line", Jq.Value.int(1)) ])
+    Result.Ok((Ast.Literal(Jq.Value.Value.Object(loc)), advance(ts)))
+  | VarTok(name) -> Result.Ok((Ast.Var(name), advance(ts)))
+  | Punct("(") ->
+    let (inner, rest) = parsePipe(advance(ts))?
+    let after = expectPunct(rest, ")")?
+    Result.Ok((inner, after))
+  | Punct("[") ->
+    if isPunct(advance(ts), "]") then
+      Result.Ok((Ast.EmptyArray, advance(advance(ts))))
+    else
+      let (inner, rest) = parsePipe(advance(ts))?
+      let after = expectPunct(rest, "]")?
+      Result.Ok((Ast.ArrayOf(inner), after))
+  | Punct("{") -> parseObject(advance(ts), [])
+  | Punct("-") ->
+    let (inner, rest) = parsePostfixNoBind(advance(ts))?
+    Result.Ok((Ast.Negate(inner), rest))
+  | Punct("+") -> parsePostfixNoBind(advance(ts))
+  | Ident(word) -> parseWord(word, ts)
+  | _ -> Result.Error(unexpected(ts))
+
+
+/// A term and its suffixes, without `as`, for unary minus, `try` and `reduce`
+let parsePostfixNoBind(ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  let (term, rest) = parseTerm(ts)?
+  parseSuffixes(term, rest)
+
+
+let parseWord(word: String, ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  let rest = advance(ts)
+  match word with
+  | "null" -> Result.Ok((Ast.Literal(Jq.Value.Value.Null), rest))
+  | "true" -> Result.Ok((Ast.Literal(Jq.Value.Value.Boolean(true)), rest))
+  | "false" -> Result.Ok((Ast.Literal(Jq.Value.Value.Boolean(false)), rest))
+  | "if" -> parseIf(rest)
+  | "try" ->
+    let (body, afterBody) = parsePostfixNoBind(rest)?
+    if isKeyword(afterBody, "catch") then
+      let (handler, afterHandler) = parsePostfixNoBind(advance(afterBody))?
+      Result.Ok((Ast.Try(body, Option.Some(handler)), afterHandler))
+    else
+      Result.Ok((Ast.Try(body, Option.None), afterBody))
+  | "reduce" ->
+    // the source is any expression short of `|`, `,` and `as`, as in gojq
+    let (source, afterSource) = parseAlt(rest)?
+    let afterAs = expectKeyword(afterSource, "as")?
+    let (patterns, afterPattern) = parsePatterns(afterAs, [])?
+    let afterOpen = expectPunct(afterPattern, "(")?
+    let (init, afterInit) = parsePipe(afterOpen)?
+    let afterSemi = expectPunct(afterInit, ";")?
+    let (update, afterUpdate) = parsePipe(afterSemi)?
+    let after = expectPunct(afterUpdate, ")")?
+    Result.Ok((Ast.Reduce(source, patterns, init, update), after))
+  | "foreach" ->
+    let (source, afterSource) = parseAlt(rest)?
+    let afterAs = expectKeyword(afterSource, "as")?
+    let (patterns, afterPattern) = parsePatterns(afterAs, [])?
+    let afterOpen = expectPunct(afterPattern, "(")?
+    let (init, afterInit) = parsePipe(afterOpen)?
+    let afterSemi = expectPunct(afterInit, ";")?
+    let (update, afterUpdate) = parsePipe(afterSemi)?
+    if isPunct(afterUpdate, ";") then
+      let (extract, afterExtract) = parsePipe(advance(afterUpdate))?
+      let after = expectPunct(afterExtract, ")")?
+      Result.Ok((Ast.Foreach(source, patterns, init, update, Option.Some(extract)), after))
+    else
+      let after = expectPunct(afterUpdate, ")")?
+      Result.Ok((Ast.Foreach(source, patterns, init, update, Option.None), after))
+  | "break" ->
+    match peek(rest) with
+    | VarTok(name) -> Result.Ok((Ast.Break(name), advance(rest)))
+    | _ -> Result.Error(unexpected(rest))
+  | "def" ->
+    // a def where a term is expected, as in `1 + def f: 2; f`
+    parsePipe(ts)
+  | _ ->
+    if Stdlib.List.contains(keywords, word) then
+      Result.Error(unexpected(ts))
+    else if isPunct(rest, "(") then
+      let (args, after) = parseArgs(advance(rest), [])?
+      Result.Ok((Ast.Call(word, args), after))
+    else
+      Result.Ok((Ast.Call(word, []), rest))
+
+
+let parseArgs(ts: List<Jq.Lexer.Token>, acc: List<Ast>): Parsed<List<Ast>> =
+  let (arg, rest) = parsePipe(ts)?
+  let args = [arg, ...acc]
+  if isPunct(rest, ";") then parseArgs(advance(rest), args)
+  else
+    let after = expectPunct(rest, ")")?
+    Result.Ok((Stdlib.List.reverse(args), after))
+
+
+/// `if` after the keyword: elifs nest as further ifs, and a missing else is `.`
+let parseIf(ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  let (cond, afterCond) = parsePipe(ts)?
+  let afterThen = expectKeyword(afterCond, "then")?
+  let (thenBranch, afterBranch) = parsePipe(afterThen)?
+  if isKeyword(afterBranch, "elif") then
+    let (elseBranch, after) = parseIf(advance(afterBranch))?
+    Result.Ok((Ast.If(cond, thenBranch, Option.Some(elseBranch)), after))
+  else if isKeyword(afterBranch, "else") then
+    let (elseBranch, afterElse) = parsePipe(advance(afterBranch))?
+    let after = expectKeyword(afterElse, "end")?
+    Result.Ok((Ast.If(cond, thenBranch, Option.Some(elseBranch)), after))
+  else
+    let after = expectKeyword(afterBranch, "end")?
+    Result.Ok((Ast.If(cond, thenBranch, Option.None), after))
+
+
+// ---------------------------------------------------------------------------
+// Object construction
+
+let parseObject(ts: List<Jq.Lexer.Token>, acc: List<(Ast * Ast)>): Parsed<Ast> =
+  if isPunct(ts, "}") then
+    Result.Ok((Ast.ObjectOf(Stdlib.List.reverse(acc)), advance(ts)))
+  else
+    let (entry, rest) = parseObjectEntry(ts)?
+    let entries = [entry, ...acc]
+    if isPunct(rest, ",") then parseObject(advance(rest), entries)
+    else
+      let after = expectPunct(rest, "}")?
+      Result.Ok((Ast.ObjectOf(Stdlib.List.reverse(entries)), after))
+
+
+let parseObjectEntry(ts: List<Jq.Lexer.Token>): Parsed<(Ast * Ast)> =
+  match peek(ts) with
+  | VarTok("__loc__") ->
+    let (loc, rest) = parseTerm(ts)?
+    Result.Ok(((Ast.Literal(Jq.Value.Value.Text("__loc__")), loc), rest))
+  | VarTok(name) ->
+    let rest = advance(ts)
+    if isPunct(rest, ":") then
+      let (value, after) = parseObjectValue(advance(rest))?
+      Result.Ok(((Ast.Var(name), value), after))
+    else
+      Result.Ok(((Ast.Literal(Jq.Value.Value.Text(name)), Ast.Var(name)), rest))
+  | Ident(name) -> objectEntryWithKey(Ast.Literal(Jq.Value.Value.Text(name)), advance(ts))
+  | NumberTok(n) ->
+    Result.Error(unexpected(ts))
+  | StringTok(parts) ->
+    let key = stringAst(Option.None, parts)?
+    objectEntryWithKey(key, advance(ts))
+  | FormatTok(name) ->
+    match peek(advance(ts)) with
+    | StringTok(parts) ->
+      let key = stringAst(Option.Some(name), parts)?
+      objectEntryWithKey(key, advance(advance(ts)))
+    | _ -> objectEntryWithKey(Ast.FormatAll(name), advance(ts))
+  | Punct("(") ->
+    let (key, rest) = parsePipe(advance(ts))?
+    let afterClose = expectPunct(rest, ")")?
+    let afterColon = expectPunct(afterClose, ":")?
+    let (value, after) = parseObjectValue(afterColon)?
+    Result.Ok(((key, value), after))
+  | _ -> Result.Error(unexpected(ts))
+
+
+/// `key: value`, or `key` alone meaning `key: .key`
+let objectEntryWithKey(key: Ast, ts: List<Jq.Lexer.Token>): Parsed<(Ast * Ast)> =
+  if isPunct(ts, ":") then
+    let (value, after) = parseObjectValue(advance(ts))?
+    Result.Ok(((key, value), after))
+  else
+    // {"\(e)"} reads `.[k]` for each key k that e gives, not every key with every k
+    Result.Ok(((key, Ast.Index(Ast.Identity, Ast.Var(entryKey))), ts))
+
+
+/// The variable an object entry's value reads its own key through. No query can name it
+val entryKey: String = "*key"
+
+
+/// An object value: expressions without `,`, joined by `|`
+let parseObjectValue(ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  let (first, rest) = parseAltBind(ts)?
+  parseObjectValueRest(first, rest)
+
+
+let parseObjectValueRest(lhs: Ast, ts: List<Jq.Lexer.Token>): Parsed<Ast> =
+  if isPunct(ts, "|") then
+    let (rhs, rest) = parseAlt(advance(ts))?
+    parseObjectValueRest(Ast.Pipe(lhs, rhs), rest)
+  else
+    Result.Ok((lhs, ts))
+
+
+// ---------------------------------------------------------------------------
+// Destructuring patterns
+
+let parsePatterns(ts: List<Jq.Lexer.Token>, acc: List<Pattern>): Parsed<List<Pattern>> =
+  let (pattern, rest) = parsePattern(ts)?
+  let patterns = [pattern, ...acc]
+  if isPunct(rest, "?//") then parsePatterns(advance(rest), patterns)
+  else Result.Ok((Stdlib.List.reverse(patterns), rest))
+
+
+let parsePattern(ts: List<Jq.Lexer.Token>): Parsed<Pattern> =
+  match peek(ts) with
+  | VarTok(name) -> Result.Ok((Pattern.PVar(name), advance(ts)))
+  | Punct("[") -> parseArrayPattern(advance(ts), [])
+  | Punct("{") -> parseObjectPattern(advance(ts), [])
+  | _ -> Result.Error(unexpected(ts))
+
+
+let parseArrayPattern(ts: List<Jq.Lexer.Token>, acc: List<Pattern>): Parsed<Pattern> =
+  let (pattern, rest) = parsePattern(ts)?
+  let patterns = [pattern, ...acc]
+  if isPunct(rest, ",") then parseArrayPattern(advance(rest), patterns)
+  else
+    let after = expectPunct(rest, "]")?
+    Result.Ok((Pattern.PArray(Stdlib.List.reverse(patterns)), after))
+
+
+let parseObjectPattern(ts: List<Jq.Lexer.Token>, acc: List<(Ast * Pattern)>): Parsed<Pattern> =
+  let (entry, rest) = parseObjectPatternEntry(ts)?
+  let entries = [entry, ...acc]
+  if isPunct(rest, ",") then parseObjectPattern(advance(rest), entries)
+  else
+    let after = expectPunct(rest, "}")?
+    Result.Ok((Pattern.PObject(Stdlib.List.reverse(entries)), after))
+
+
+let parseObjectPatternEntry(ts: List<Jq.Lexer.Token>): Parsed<(Ast * Pattern)> =
+  match peek(ts) with
+  | VarTok(name) ->
+    let rest = advance(ts)
+    if isPunct(rest, ":") then
+      // `$name: pattern` binds $name to the field as well as destructuring it
+      let (inner, after) = parsePattern(advance(rest))?
+      Result.Ok(((Ast.Literal(Jq.Value.Value.Text(name)), Pattern.PAlso(name, inner)), after))
+    else
+      Result.Ok(((Ast.Literal(Jq.Value.Value.Text(name)), Pattern.PVar(name)), rest))
+  | Ident(name) ->
+    let afterColon = expectPunct(advance(ts), ":")?
+    let (inner, after) = parsePattern(afterColon)?
+    Result.Ok(((Ast.Literal(Jq.Value.Value.Text(name)), inner), after))
+  | StringTok(parts) ->
+    let key = stringAst(Option.None, parts)?
+    let afterColon = expectPunct(advance(ts), ":")?
+    let (inner, after) = parsePattern(afterColon)?
+    Result.Ok(((key, inner), after))
+  | Punct("(") ->
+    let (key, rest) = parsePipe(advance(ts))?
+    let afterClose = expectPunct(rest, ")")?
+    let afterColon = expectPunct(afterClose, ":")?
+    let (inner, after) = parsePattern(afterColon)?
+    Result.Ok(((key, inner), after))
+  | _ -> Result.Error(unexpected(ts))
+
+
+// ---------------------------------------------------------------------------
+
+/// Definitions and the query after them
+let parseTopLevel(tokens: List<Jq.Lexer.Token>): Parsed<Ast> =
+  if isKeyword(tokens, "def") then
+    let (defs, afterDefs) = parseDefs(tokens, [])?
+    match peek(afterDefs) with
+    | End -> Result.Error(missingQuery)
+    | _ ->
+      let (body, afterBody) = parsePipe(afterDefs)?
+      Result.Ok((Ast.Defs(defs, body), afterBody))
+  else
+    parsePipe(tokens)
+
+
+// ---------------------------------------------------------------------------
+// Modules: `module {meta};`, then `import "path" as name;` and `include "path";`, then
+// definitions and, in a program, the query
+
+type Import =
+  { path: String
+    /// `as name`, or `as $name` for a JSON data module; None for include
+    alias: Stdlib.Option.Option<String>
+    /// The metadata object after the path, such as `{search: "./"}`
+    meta: Dict<String, Jq.Value.Value> }
+
+
+type Module =
+  { /// The `module {...};` directive's object
+    meta: Dict<String, Jq.Value.Value>
+    imports: List<Import>
+    defs: List<FnDef>
+    /// The query after the definitions; None for a library
+    body: Stdlib.Option.Option<Ast> }
+
+
+/// A constant object, as module metadata must be
+let constantObject(ast: Ast, ts: List<Jq.Lexer.Token>): Result<Dict<String, Jq.Value.Value>, ParseError> =
+  match constantValue(ast) with
+  | Some(Object(d)) -> Result.Ok(d)
+  | _ -> Result.Error({ unexpected(ts) with message = "module metadata must be constant" })
+
+
+let constantValue(ast: Ast): Stdlib.Option.Option<Jq.Value.Value> =
+  match ast with
+  | Literal(v) -> Option.Some(v)
+  | EmptyArray -> Option.Some(Jq.Value.Value.Array([]))
+  | ArrayOf(inner) ->
+    let items = Stdlib.List.map(commaItems(inner), fun i -> constantValue(i))
+    if Stdlib.List.any(items, fun i -> i == Option.None) then Option.None
+    else Option.Some(Jq.Value.Value.Array(Stdlib.List.filterMap(items, fun i -> i)))
+  | ObjectOf(entries) ->
+    let pairs =
+      Stdlib.List.map(entries, fun pair ->
+        let (k, v) = pair
+        match (constantValue(k), constantValue(v)) with
+        | (Some(Text(key)), Some(value)) -> Option.Some((key, value))
+        | _ -> Option.None)
+    if Stdlib.List.any(pairs, fun p -> p == Option.None) then Option.None
+    else Option.Some(Jq.Value.Value.Object(Stdlib.Dict.fromList(Stdlib.List.filterMap(pairs, fun p -> p))))
+  | Negate(Literal(Number(n))) ->
+    Jq.Natives.negate(n) |> Stdlib.Result.toOption
+  | _ -> Option.None
+
+
+let commaItems(ast: Ast): List<Ast> =
+  match ast with
+  | Comma(left, right) -> [ ...commaItems(left), ...commaItems(right) ]
+  | other -> [ other ]
+
+
+/// The directive, imports and includes at the front of <param ts>
+let parseHeader(ts: List<Jq.Lexer.Token>): Parsed<(Dict<String, Jq.Value.Value> * List<Import>)> =
+  let (meta, afterMeta) =
+    match (peek(ts), peek(advance(ts))) with
+    | (Ident("module"), Punct("{")) ->
+      let (ast, rest) = parseTerm(advance(ts))?
+      let d = constantObject(ast, advance(ts))?
+      (d, expectPunct(rest, ";")?)
+    | _ -> (Dict {}, ts)
+  let (imports, rest) = parseImports(afterMeta, [])?
+  Result.Ok(((meta, imports), rest))
+
+
+let parseImports(ts: List<Jq.Lexer.Token>, acc: List<Import>): Parsed<List<Import>> =
+  let isImport = isKeyword(ts, "import")
+  if isImport || isKeyword(ts, "include") then
+    match peek(advance(ts)) with
+    | StringTok([Chunk(path)]) ->
+      let afterPath = advance(advance(ts))
+      let (alias, afterAlias) = if isImport then parseAlias(afterPath)? else (Option.None, afterPath)
+      let (meta, afterMeta) =
+        if isPunct(afterAlias, "{") then
+          let (ast, rest) = parseTerm(afterAlias)?
+          (constantObject(ast, afterAlias)?, rest)
+        else
+          (Dict {}, afterAlias)
+      let afterSemi = expectPunct(afterMeta, ";")?
+      parseImports(afterSemi, [ Import { path = path, alias = alias, meta = meta }, ...acc ])
+    | StringTok([]) -> Result.Error(unexpected(advance(ts)))
+    | _ -> Result.Error(unexpected(advance(ts)))
+  else
+    Result.Ok((Stdlib.List.reverse(acc), ts))
+
+
+/// `as name` or `as $name` after an import's path
+let parseAlias(ts: List<Jq.Lexer.Token>): Parsed<Stdlib.Option.Option<String>> =
+  let afterAs = expectKeyword(ts, "as")?
+  match peek(afterAs) with
+  | Ident(name) -> Result.Ok((Option.Some(name), advance(afterAs)))
+  | VarTok(name) -> Result.Ok((Option.Some("$" + name), advance(afterAs)))
+  | _ -> Result.Error(unexpected(afterAs))
+
+
+/// A module's source: its header, its definitions, and the query after them if any.
+/// <param needQuery> is a program's rule that something follows the definitions
+let parseModule(source: String, needQuery: Bool): Result<Module, ParseError> =
+  match Jq.Lexer.lex(source) with
+  | LexFailed(e, offset) -> Result.Error(ParseError { message = e, at = ErrorAt.Offset(offset) })
+  | Lexed(tokens, offsets, _) ->
+    let parsed =
+      match parseHeader(tokens) with
+      | Error(e) -> Result.Error(e)
+      | Ok(((meta, imports), rest)) ->
+        match parseDefs(rest, []) with
+        | Error(e) -> Result.Error(e)
+        | Ok((defs, afterDefs)) ->
+          match peek(afterDefs) with
+          | End ->
+            if needQuery then Result.Error(missingQuery)
+            else Result.Ok(Module { meta = meta, imports = imports, defs = defs, body = Option.None })
+          | _ ->
+            match parsePipe(afterDefs) with
+            | Error(e) -> Result.Error(e)
+            | Ok((body, afterBody)) ->
+              match peek(afterBody) with
+              | End -> Result.Ok(Module { meta = meta, imports = imports, defs = defs, body = Option.Some(body) })
+              | _ -> Result.Error(unexpected(afterBody))
+    parsed |> Stdlib.Result.mapError(fun e -> locate(e, tokens, offsets))
+
+
+/// gojq reports this as a compile error rather than a parse error
+val missingQuery: ParseError =
+  ParseError { message = "missing query (try \".\")", at = ErrorAt.Offset(0) }
+
+
+/// A whole program, or where and why it does not parse (the place always an Offset)
+let parseProgram(source: String): Result<Ast, ParseError> =
+  match Jq.Lexer.lex(source) with
+  | LexFailed(e, offset) -> Result.Error(ParseError { message = e, at = ErrorAt.Offset(offset) })
+  | Lexed(tokens, offsets, _) ->
+    match peek(tokens) with
+    | End -> Result.Error(missingQuery)
+    | _ ->
+      match parseTopLevel(tokens) with
+      | Error(e) -> Result.Error(locate(e, tokens, offsets))
+      | Ok((ast, rest)) ->
+        match peek(rest) with
+        | End -> Result.Ok(ast)
+        | _ -> Result.Error(locate(unexpected(rest), tokens, offsets))
+
+
+/// The definitions of a library such as builtin.jq
+let parseLibrary(source: String): Result<List<FnDef>, String> =
+  match Jq.Lexer.lex(source) with
+  | LexFailed(e, _) -> Result.Error(e)
+  | Lexed(tokens, _, _) ->
+    match parseDefs(tokens, []) with
+    | Error(e) -> Result.Error(e.message)
+    | Ok((defs, rest)) ->
+      match peek(rest) with
+      | End -> Result.Ok(defs)
+      | _ -> Result.Error((unexpected(rest)).message)

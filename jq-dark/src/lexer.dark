@@ -1,0 +1,195 @@
+// Turns a jq program into tokens. String interpolation is lexed recursively: the
+// query inside \( ... ) becomes its own token list.
+
+type StrPart =
+  | Chunk(String)
+  /// The tokens inside \( ... ), with the offset of each in the source
+  | Interp(List<Token>, List<Int64>)
+
+type Token =
+  | Dot
+  | DotDot
+  | FieldTok(String)
+  | Ident(String)
+  | VarTok(String)
+  | FormatTok(String)
+  | NumberTok(Jq.Value.Num)
+  | StringTok(List<StrPart>)
+  | Punct(String)
+  | End
+
+
+let isIdentStart(c: Char): Bool = Stdlib.Char.isASCIILetter(c) || c == '_'
+
+let isIdentChar(c: Char): Bool = isIdentStart(c) || Stdlib.Char.isDigit(c)
+
+
+let takeWhile(cs: List<Char>, keep: Char -> Bool, acc: List<Char>): (String * List<Char>) =
+  match cs with
+  | [c, ...rest] when keep(c) -> takeWhile(rest, keep, [c, ...acc])
+  | _ -> (Stdlib.String.fromList(Stdlib.List.reverse(acc)), cs)
+
+
+/// An identifier, with `::` module qualifiers kept as part of it
+let takeIdent(cs: List<Char>): (String * List<Char>) =
+  let (name, rest) = takeWhile(cs, fun c -> isIdentChar(c), [])
+  match rest with
+  | [':', ':', c, ...more] when isIdentStart(c) ->
+    let (tail, after) = takeIdent([c, ...more])
+    (name + "::" + tail, after)
+  | _ -> (name, rest)
+
+
+/// A comment runs to the end of the line, and on past a newline that an odd
+/// number of backslashes escapes
+let skipComment(cs: List<Char>, backslashes: Int64): List<Char> =
+  match cs with
+  | [] -> []
+  | ['\\', ...rest] -> skipComment(rest, backslashes + 1)
+  | [c, ...rest] when Jq.Value.isLineBreak(c) ->
+    if backslashes % 2 == 1 then skipComment(rest, 0) else rest
+  | [_, ...rest] -> skipComment(rest, 0)
+
+
+let isNumberStart(c: Char): Bool = Stdlib.Char.isDigit(c)
+
+
+/// The digits, point and exponent of a number literal
+let takeNumber(cs: List<Char>, acc: List<Char>, seenE: Bool): (String * List<Char>) =
+  match cs with
+  | [c, ...rest] when Stdlib.Char.isDigit(c) || c == '.' -> takeNumber(rest, [c, ...acc], seenE)
+  | [e, sign, ...rest] when (e == 'e' || e == 'E') && Stdlib.Bool.not(seenE) && (sign == '+' || sign == '-') ->
+    takeNumber(rest, [sign, e, ...acc], true)
+  | [e, ...rest] when (e == 'e' || e == 'E') && Stdlib.Bool.not(seenE) ->
+    takeNumber(rest, [e, ...acc], true)
+  | _ -> (Stdlib.String.fromList(Stdlib.List.reverse(acc)), cs)
+
+
+val twoCharPuncts: List<String> =
+  [ "|=", "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "//" ]
+
+
+type LexResult =
+  /// The tokens, the offset in the source of each, and the text after them
+  | Lexed(List<Token>, List<Int64>, List<Char>)
+  /// What went wrong, and its offset in the source
+  | LexFailed(String, Int64)
+
+
+/// Tokens up to the end, or, inside an interpolation (<param depth> above 0), up to
+/// the `)` that closes it. <param acc> and <param at> (each token's offset in the source,
+/// which is <param total> characters long) are reversed.
+let lexTokens(cs: List<Char>, depth: Int64, acc: List<Token>, at: List<Int64>, total: Int64): LexResult =
+  let here = total - Stdlib.List.length(cs)
+  let emit = fun (token, after, newDepth) -> lexTokens(after, newDepth, [token, ...acc], [here, ...at], total)
+  match cs with
+  | [] ->
+    if depth > 0 then LexResult.LexFailed("unterminated string interpolation", here)
+    else LexResult.Lexed(Stdlib.List.reverse([Token.End, ...acc]), Stdlib.List.reverse([here, ...at]), [])
+  | [c, ...rest] when c == ' ' || c == '\t' || Jq.Value.isLineBreak(c) -> lexTokens(rest, depth, acc, at, total)
+  | ['#', ...rest] -> lexTokens(skipComment(rest, 0), depth, acc, at, total)
+  | ['(', ...rest] ->
+    // depth counts open parentheses only inside an interpolation
+    let inner = if depth > 0 then depth + 1 else 0
+    emit(Token.Punct("("), rest, inner)
+  | [')', ...rest] ->
+    if depth == 1 then
+      LexResult.Lexed(Stdlib.List.reverse([Token.End, ...acc]), Stdlib.List.reverse([here, ...at]), rest)
+    else if depth > 1 then emit(Token.Punct(")"), rest, depth - 1)
+    else emit(Token.Punct(")"), rest, 0)
+  | ['.', '.', ...rest] -> emit(Token.DotDot, rest, depth)
+  | ['.', d, ...rest] when Stdlib.Char.isDigit(d) ->
+    // .5 is a number
+    let (text, after) = takeNumber(cs, [], false)
+    match Stdlib.Float64.parse(text) with
+    | Ok(_) -> emit(Token.NumberTok(Jq.Value.parseNumberText(text)), after, depth)
+    | Error(_) -> LexResult.LexFailed($"invalid token \"{text}\"", here)
+  | ['.', c, ...rest] when isIdentStart(c) ->
+    let (name, after) = takeWhile([c, ...rest], fun x -> isIdentChar(x), [])
+    emit(Token.FieldTok(name), after, depth)
+  | ['.', ...rest] -> emit(Token.Dot, rest, depth)
+  | ['$', '_', '_', 'l', 'o', 'c', '_', '_', ...rest] -> emit(Token.VarTok("__loc__"), rest, depth)
+  | ['$', c, ...rest] when isIdentStart(c) ->
+    let (name, after) = takeIdent([c, ...rest])
+    emit(Token.VarTok(name), after, depth)
+  | ['@', c, ...rest] when isIdentChar(c) ->
+    let (name, after) = takeWhile([c, ...rest], fun x -> isIdentChar(x), [])
+    emit(Token.FormatTok(name), after, depth)
+  | ['"', ...rest] ->
+    match lexString(rest, [], [], total) with
+    | Ok((parts, after)) -> emit(Token.StringTok(parts), after, depth)
+    | Error((e, offset)) -> LexResult.LexFailed(e, offset)
+  | [c, ...rest] when isIdentStart(c) ->
+    let (name, after) = takeIdent(cs)
+    emit(Token.Ident(name), after, depth)
+  | [c, ...rest] when isNumberStart(c) ->
+    let (text, after) = takeNumber(cs, [], false)
+    match (Stdlib.Float64.parse(text), after) with
+    // a letter straight after a number, as in `0then`, is gojq's invalid token "0t"
+    | (_, [c, ..._]) when isIdentStart(c) ->
+      LexResult.LexFailed("invalid token " + Jq.Value.quote(text + Stdlib.String.fromChar(c)), here)
+    | (Ok(_), _) -> emit(Token.NumberTok(Jq.Value.parseNumberText(text)), after, depth)
+    | (Error(_), _) -> LexResult.LexFailed($"invalid token \"{text}\"", here)
+  | ['?', '/', '/', ...rest] -> emit(Token.Punct("?//"), rest, depth)
+  | ['/', '/', '=', ...rest] -> emit(Token.Punct("//="), rest, depth)
+  | [a, b, ...rest] when Stdlib.List.contains(twoCharPuncts, Stdlib.String.fromList([a, b])) ->
+    emit(Token.Punct(Stdlib.String.fromList([a, b])), rest, depth)
+  | [c, ...rest] ->
+    let s = Stdlib.String.fromChar(c)
+    if Stdlib.String.contains("|,=<>+-*/%[]{}:;?", s) then emit(Token.Punct(s), rest, depth)
+    else LexResult.LexFailed("unexpected token " + Jq.Value.quote(s), here)
+
+
+let flushChunk(chunk: List<String>, parts: List<StrPart>): List<StrPart> =
+  match chunk with
+  | [] -> parts
+  | _ -> [StrPart.Chunk(Stdlib.String.join(Stdlib.List.reverse(chunk), "")), ...parts]
+
+
+/// A string literal's parts after the opening quote, and the text after the closing one.
+/// <param chunk> is the literal text of the part being read, reversed. An error comes with
+/// its offset in the source, which is <param total> characters long
+let lexString(
+  cs: List<Char>,
+  chunk: List<String>,
+  parts: List<StrPart>,
+  total: Int64)
+  : Result<(List<StrPart> * List<Char>), (String * Int64)> =
+  let here = total - Stdlib.List.length(cs)
+  match cs with
+  | [] -> Result.Error(("unterminated string literal", total))
+  | ['"', ...rest] -> Result.Ok((Stdlib.List.reverse(flushChunk(chunk, parts)), rest))
+  | ['\\', '(', ...rest] ->
+    match lexTokens(rest, 1, [], [], total) with
+    | Lexed(tokens, offsets, after) ->
+      lexString(after, [], [StrPart.Interp(tokens, offsets), ...flushChunk(chunk, parts)], total)
+    | LexFailed(e, offset) -> Result.Error((e, offset))
+  | ['\\', 'u', ...rest] ->
+    match Jq.Value.readUnicodeEscape(rest) with
+    | Some((text, after)) -> lexString(after, [text, ...chunk], parts, total)
+    | None ->
+      // named with the hex digits read before the one that broke it, as gojq does
+      let digits = Stdlib.List.take(Stdlib.List.takeWhile(rest, fun c -> Jq.Value.hexValue(c) != Option.None), 4)
+      Result.Error(("invalid escape sequence \"\\u" + Stdlib.String.fromList(digits) + "\" in string literal", here))
+  | ['\\'] -> Result.Error(("unterminated string literal", total))
+  | ['\\', e, ...rest] ->
+    let text =
+      match e with
+      | '"' -> Option.Some("\"")
+      | '\\' -> Option.Some("\\")
+      | '/' -> Option.Some("/")
+      | 'b' -> Option.Some(Jq.Value.codepointText(8))
+      | 'f' -> Option.Some(Jq.Value.codepointText(12))
+      | 'n' -> Option.Some("\n")
+      | 'r' -> Option.Some("\r")
+      | 't' -> Option.Some("\t")
+      | _ -> Option.None
+    match text with
+    | Some(t) -> lexString(rest, [t, ...chunk], parts, total)
+    | None -> Result.Error(($"invalid escape sequence \"\\{e}\" in string literal", here))
+  | [c, ...rest] -> lexString(rest, [Stdlib.String.fromChar(c), ...chunk], parts, total)
+
+
+let lex(source: String): LexResult =
+  let cs = Stdlib.String.toList(source)
+  lexTokens(cs, 0, [], [], Stdlib.List.length(cs))

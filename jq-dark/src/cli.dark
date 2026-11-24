@@ -1,0 +1,547 @@
+// The jq command line: flags, reading stdin, printing outputs, exit codes.
+// Exit codes follow gojq: 0 ok, 1 falsy (-e), 2 flags, 3 compile, 4 no value (-e), 5 error.
+
+type Options =
+  { compact: Bool
+    rawOutput: Bool
+    joinOutput: Bool
+    nullInput: Bool
+    rawInput: Bool
+    slurp: Bool
+    exitStatus: Bool
+    indent: String
+    query: Stdlib.Option.Option<String>
+    named: Dict<String, Jq.Value.Value>
+    positional: List<Jq.Value.Value>
+    /// The files to read, in order; `-` is stdin
+    files: List<String>
+    /// -f: the file the query is read from, so every word is a file or argument
+    queryFile: Stdlib.Option.Option<String>
+    /// --raw-output0: raw output, each value ended by NUL
+    nulSeparated: Bool
+    /// -L: where modules are looked for
+    libraryPaths: List<String>
+    /// -C: color, unless -M
+    color: Bool
+    monochrome: Bool
+    /// GOJQ_COLORS, read once the flags are
+    colors: Jq.Value.Colors
+    /// --stream: each input as its [path, leaf] events
+    stream: Bool
+    /// What the words after the query are: "files", "args" or "jsonargs"
+    restAre: String }
+
+
+val defaults: Options =
+  Options
+    { compact = false
+      rawOutput = false
+      joinOutput = false
+      nullInput = false
+      rawInput = false
+      slurp = false
+      exitStatus = false
+      indent = "  "
+      query = Option.None
+      named = Dict {}
+      positional = []
+      files = []
+      queryFile = Option.None
+      nulSeparated = false
+      libraryPaths = []
+      color = false
+      monochrome = false
+      colors = Jq.Value.defaultColors
+      stream = false
+      restAre = "files" }
+
+
+/// One short flag letter
+let shortFlag(o: Options, c: Char): Result<Options, String> =
+  match c with
+  | 'c' -> Result.Ok({ o with compact = true })
+  | 'r' -> Result.Ok({ o with rawOutput = true })
+  | 'j' -> Result.Ok({ o with rawOutput = true, joinOutput = true })
+  | 'n' -> Result.Ok({ o with nullInput = true })
+  | 'R' -> Result.Ok({ o with rawInput = true })
+  | 's' -> Result.Ok({ o with slurp = true })
+  | 'e' -> Result.Ok({ o with exitStatus = true })
+  | 'M' -> Result.Ok({ o with monochrome = true })
+  | 'C' -> Result.Ok({ o with color = true })
+  | 'a' -> Result.Ok(o)
+  | 'S' -> Result.Ok(o)
+  | 'f' -> Result.Ok(o)
+  | _ -> Result.Error($"unknown flag `{c}'")
+
+
+/// The long flags that take no value
+val booleanLongFlags: List<String> =
+  [ "--compact-output", "--raw-output", "--join-output", "--null-input", "--raw-input", "--slurp"
+    "--exit-status", "--monochrome-output", "--sort-keys", "--tab", "--args", "--jsonargs"
+    "--raw-output0", "--color-output", "--stream" ]
+
+
+/// As gojq reads `-x...`: short flags, unless a character that is neither a flag nor a letter
+/// comes first, as in `-.` or `-1[0]`, which make it a word (a query beginning with -)
+let looksLikeShortFlags(arg: String): Bool =
+  let letters = Stdlib.String.toList(Stdlib.String.dropFirst(arg, 1))
+  Stdlib.String.length(arg) > 1
+  && Stdlib.List.all(letters, fun c -> Stdlib.Char.isASCIILetter(c))
+
+
+let parseFlags(args: List<String>, o: Options, afterDashDash: Bool): Result<Options, String> =
+  match args with
+  | [] -> Result.Ok(o)
+  | [arg, ...rest] ->
+    let isFlag =
+      if Stdlib.String.startsWith(arg, "--") then true
+      else Stdlib.String.startsWith(arg, "-") && looksLikeShortFlags(arg)
+    let libraryFlag = Stdlib.Bool.not(afterDashDash) && Stdlib.String.startsWith(arg, "-L")
+    if libraryFlag then
+      // -L dir, -Ldir and -L=dir
+      let attached = Stdlib.String.dropFirst(arg, 2)
+      let value = if Stdlib.String.startsWith(attached, "=") then Stdlib.String.dropFirst(attached, 1) else attached
+      if value != "" then
+        parseFlags(rest, { o with libraryPaths = Stdlib.List.append(o.libraryPaths, value) }, false)
+      else
+        match rest with
+        | [dir, ...more] -> parseFlags(more, { o with libraryPaths = Stdlib.List.append(o.libraryPaths, dir) }, false)
+        | [] -> Result.Error("expected argument for flag `-L'")
+    else if afterDashDash || Stdlib.Bool.not(isFlag) then
+      parseFlags(rest, positionalWord(o, arg)?, afterDashDash)
+    else if Stdlib.String.startsWith(arg, "--") && Stdlib.String.contains(arg, "=") && arg != "--" then
+      // --name=value is --name value
+      let name = Stdlib.String.split(arg, "=") |> Stdlib.List.head |> Stdlib.Option.withDefault(arg)
+      let value = Stdlib.String.dropFirst(arg, Stdlib.String.length(name) + 1)
+      if Stdlib.List.contains(booleanLongFlags, name) then
+        Result.Error($"boolean flag `{name}' cannot have an argument")
+      else
+        parseFlags([name, value, ...rest], o, afterDashDash)
+    else
+      match arg with
+      | "--" -> parseFlags(rest, o, true)
+      | "--compact-output" -> parseFlags(rest, { o with compact = true }, false)
+      | "--raw-output" -> parseFlags(rest, { o with rawOutput = true }, false)
+      | "--join-output" -> parseFlags(rest, { o with rawOutput = true, joinOutput = true }, false)
+      | "--null-input" -> parseFlags(rest, { o with nullInput = true }, false)
+      | "--raw-input" -> parseFlags(rest, { o with rawInput = true }, false)
+      | "--slurp" -> parseFlags(rest, { o with slurp = true }, false)
+      | "--exit-status" -> parseFlags(rest, { o with exitStatus = true }, false)
+      | "--monochrome-output" -> parseFlags(rest, { o with monochrome = true }, false)
+      | "--color-output" -> parseFlags(rest, { o with color = true }, false)
+      | "--stream" -> parseFlags(rest, { o with stream = true }, false)
+      | "--sort-keys" -> parseFlags(rest, o, false)
+      | "--tab" -> parseFlags(rest, { o with indent = "\t" }, false)
+      | "--args" -> parseFlags(rest, { o with restAre = "args" }, false)
+      | "--jsonargs" -> parseFlags(rest, { o with restAre = "jsonargs" }, false)
+      | "--raw-output0" -> parseFlags(rest, { o with rawOutput = true, nulSeparated = true }, false)
+      | "--library-path" ->
+        match rest with
+        | [dir, ...more] -> parseFlags(more, { o with libraryPaths = Stdlib.List.append(o.libraryPaths, dir) }, false)
+        | [] -> Result.Error("expected argument for flag `--library-path'")
+      | "--from-file" ->
+        match rest with
+        | [file, ...more] -> parseFlags(more, { o with queryFile = Option.Some(file) }, false)
+        | [] -> Result.Error("expected a query file for flag `--from-file'")
+      | "--slurpfile" ->
+        match rest with
+        | [name, file, ...more] ->
+          let _ = validVariable(name)?
+          let text = readFile(file)?
+          let (values, error) = Jq.Value.parseStream(text)
+          match error with
+          | Some(e) -> Result.Error(Jq.Value.pointAt("invalid json", file, text, e.offset, false, e.message))
+          | None -> parseFlags(more, { o with named = setOnce(o.named, name, Jq.Value.Value.Array(values)) }, false)
+        | _ -> Result.Error("expected 2 arguments for flag `--slurpfile'")
+      | "--rawfile" ->
+        match rest with
+        | [name, file, ...more] ->
+          let _ = validVariable(name)?
+          let text = readFile(file)?
+          parseFlags(more, { o with named = setOnce(o.named, name, Jq.Value.Value.Text(text)) }, false)
+        | _ -> Result.Error("expected 2 arguments for flag `--rawfile'")
+      | "--indent" ->
+        match rest with
+        | [n, ...more] ->
+          match Stdlib.Int64.parse(n) with
+          | Ok(count) when count > 7 -> Result.Error($"too many indentation count: {count}")
+          | Ok(count) when count < 0 -> Result.Error($"negative indentation count: {count}")
+          | Ok(count) -> parseFlags(more, { o with indent = Stdlib.String.repeat(" ", count) }, false)
+          | Error(_) ->
+            Result.Error($"invalid argument for flag `--indent': strconv.Atoi: parsing \"{n}\": invalid syntax")
+        | [] -> Result.Error("expected argument for flag `--indent'")
+      | "--arg" ->
+        match rest with
+        | [name, value, ...more] ->
+          let _ = validVariable(name)?
+          parseFlags(more, { o with named = setOnce(o.named, name, Jq.Value.Value.Text(value)) }, false)
+        | _ -> Result.Error("expected 2 arguments for flag `--arg'")
+      | "--argjson" ->
+        match rest with
+        | [name, text, ...more] ->
+          let _ = validVariable(name)?
+          match Jq.Value.parseOneAt(text) with
+          | Ok(v) -> parseFlags(more, { o with named = setOnce(o.named, name, v) }, false)
+          | Error(e) -> Result.Error(Jq.Value.pointAt("invalid json", "$" + name, text, e.offset, false, e.message))
+        | _ -> Result.Error("expected 2 arguments for flag `--argjson'")
+      | _ ->
+        if Stdlib.String.startsWith(arg, "--") then
+          Result.Error($"unknown flag `{arg}'")
+        else
+          let letters = Stdlib.String.toList(Stdlib.String.dropFirst(arg, 1))
+          let applied =
+            Stdlib.List.fold(letters, Result.Ok(o), fun (acc, c) ->
+              match acc with
+              | Ok(current) -> shortFlag(current, c)
+              | err -> err)
+          // -f takes the next word, even inside a group such as -cfr
+          if Stdlib.List.contains(letters, 'f') then
+            match rest with
+            | [file, ...more] -> parseFlags(more, { applied? with queryFile = Option.Some(file) }, false)
+            | [] -> Result.Error("expected a query file for flag `-f'")
+          else
+            parseFlags(rest, applied?, false)
+
+
+/// A file's text, or gojq's error for a file that cannot be opened
+let readFile(name: String): Result<String, String> =
+  Stdlib.Cli.File.readText(name)
+  |> Stdlib.Result.mapError(fun e -> "open " + name + ": " + Stdlib.String.toLowercase(Stdlib.display(e)))
+
+
+/// A name --arg can bind: a jq identifier
+let validVariable(name: String): Result<Unit, String> =
+  let cs = Stdlib.String.toList(name)
+  let ok =
+    match cs with
+    | [first, ...more] ->
+      (Stdlib.Char.isASCIILetter(first) || first == '_')
+      && Stdlib.List.all(more, fun c -> Stdlib.Char.isASCIILetter(c) || Stdlib.Char.isDigit(c) || c == '_')
+    | [] -> false
+  if ok then Result.Ok(()) else Result.Error("invalid variable name: $" + name)
+
+
+/// The exit code for a command-line error: 3 for a bad variable name and 5 for an indentation
+/// count out of range, as gojq checks those after reading the flags; 2 for the rest
+let flagErrorExit(message: String): Int64 =
+  if Stdlib.String.startsWith(message, "invalid variable name") then 3
+  else if Stdlib.String.contains(message, "indentation count") then 5
+  else if Stdlib.String.startsWith(message, "invalid json") then 5
+  else if Stdlib.String.startsWith(message, "open ") then 5
+  else if Stdlib.String.startsWith(message, "expected a query file") then 5
+  else if Stdlib.String.startsWith(message, "invalid color") then 5
+  else 2
+
+
+/// The first --arg or --argjson of a name wins
+let setOnce(named: Dict<String, Jq.Value.Value>, name: String, v: Jq.Value.Value): Dict<String, Jq.Value.Value> =
+  if Stdlib.Dict.containsKey(named, name) then named else Stdlib.Dict.set(named, name, v)
+
+
+/// The query first, then files or arguments
+let positionalWord(o: Options, word: String): Result<Options, String> =
+  match (o.query, o.queryFile) with
+  | (None, None) -> Result.Ok({ o with query = Option.Some(word) })
+  | _ ->
+    match o.restAre with
+    | "args" -> Result.Ok({ o with positional = Stdlib.List.append(o.positional, Jq.Value.Value.Text(word)) })
+    | "jsonargs" ->
+      match Jq.Value.parseOneAt(word) with
+      | Ok(v) -> Result.Ok({ o with positional = Stdlib.List.append(o.positional, v) })
+      | Error(e) -> Result.Error(Jq.Value.pointAt("invalid json", "--jsonargs", word, e.offset, false, e.message))
+    | _ -> Result.Ok({ o with files = Stdlib.List.append(o.files, word) })
+
+
+let render(o: Options, v: Jq.Value.Value): String =
+  match v with
+  | Text(s) when o.rawOutput -> s
+  | _ ->
+    if o.color && Stdlib.Bool.not(o.monochrome) then
+      Jq.Value.toColoredJson(v, o.colors, (if o.compact then Option.None else Option.Some(o.indent)), "")
+    else if o.compact then Jq.Value.toJson(v)
+    else Jq.Value.toPrettyJson(v, o.indent, "")
+
+
+/// One input as the program sees it, or a failure to read one, in the order they come
+type Input =
+  /// A value, and the file it came from (`<stdin>` for stdin)
+  | Value(Jq.Value.Value, String)
+  | ReadError(String)
+
+
+/// The text of each source: the files given, or stdin. Stdin is read once; a later `-` reads
+/// nothing more, as gojq does
+let readSources(o: Options): List<(String * Result<String, String>)> =
+  let names = if Stdlib.List.isEmpty(o.files) then [ "-" ] else o.files
+  Stdlib.List.map(names, fun name ->
+    if name == "-" then
+      ("<stdin>", Result.Ok(Stdlib.Cli.Stdin.readAll() |> Stdlib.Result.withDefault("")))
+    else
+      match Stdlib.Cli.File.readText(name) with
+      | Ok(text) -> (name, Result.Ok(text))
+      | Error(e) -> (name, Result.Error("open " + name + ": " + Stdlib.String.toLowercase(Stdlib.display(e)))))
+
+
+/// Every input: JSON values, or lines with -R, each source's in turn; with -s, all of them
+/// gathered into one. An error in the JSON comes after the values before it, which run first
+let gatherInputs(o: Options): List<Input> =
+  let sources = readSources(o)
+  let failures =
+    fun _ ->
+      Stdlib.List.filterMap(sources, fun pair ->
+        let (_, text) = pair
+        match text with
+        | Error(e) -> Option.Some(Input.ReadError(e))
+        | Ok(_) -> Option.None)
+  let texts =
+    Stdlib.List.filterMap(sources, fun pair ->
+      let (name, text) = pair
+      match text with
+      | Ok(t) -> Option.Some((name, t))
+      | Error(_) -> Option.None)
+  let lastName = Stdlib.List.last(texts) |> Stdlib.Option.map(fun pair -> Stdlib.Tuple2.first(pair)) |> Stdlib.Option.withDefault("<stdin>")
+  if o.slurp && o.rawInput then
+    [ ...failures(()), Input.Value(Jq.Value.Value.Text(Stdlib.String.join(Stdlib.List.map(texts, fun pair -> Stdlib.Tuple2.second(pair)), "")), lastName) ]
+  else if o.slurp then
+    let read = Stdlib.List.map(texts, fun pair -> readSource(o, Stdlib.Tuple2.second(pair), Stdlib.Tuple2.first(pair)))
+    let all = Stdlib.List.flatten(read)
+    let values =
+      Stdlib.List.filterMap(all, fun i ->
+        match i with
+        | Value(v, _) -> Option.Some(v)
+        | ReadError(_) -> Option.None)
+    let errors = Stdlib.List.filter(all, fun i -> match i with | ReadError(_) -> true | _ -> false)
+    if Stdlib.List.isEmpty(errors) then [ ...failures(()), Input.Value(Jq.Value.Value.Array(values), lastName) ]
+    else [ ...failures(()), ...errors ]
+  else
+    Stdlib.List.flatten(
+      Stdlib.List.map(sources, fun pair ->
+        let (name, text) = pair
+        match text with
+        | Ok(t) -> readSource(o, t, name)
+        | Error(e) -> [ Input.ReadError(e) ]))
+
+
+/// The inputs in one source's text
+let readSource(o: Options, stdin: String, name: String): List<Input> =
+  if o.rawInput then
+    if o.slurp then
+      [ Input.Value(Jq.Value.Value.Text(stdin), name) ]
+    else
+      // Split at each \n, keeping a \r before it, as gojq does. A \r\n is one Char to Dark, so
+      // the \n of each goes through a private-use mark first
+      let mark = Jq.Value.codepointText(57344)
+      let marked =
+        stdin
+        |> Stdlib.String.replaceAll("\r\n", "\r" + mark)
+        |> Stdlib.String.replaceAll("\n", mark)
+      let lines = Stdlib.String.split(marked, mark)
+      let complete = if Stdlib.String.endsWith(marked, mark) then Stdlib.List.dropLast(lines) else lines
+      let nonEmpty = if stdin == "" then [] else complete
+      Stdlib.List.map(nonEmpty, fun line -> Input.Value(Jq.Value.Value.Text(line), name))
+  else
+    let (values, error) = if o.stream then Jq.Value.streamText(stdin) else Jq.Value.parseStream(stdin)
+    let read = Stdlib.List.map(values, fun v -> Input.Value(v, name))
+    match error with
+    | Some(e) -> [ ...read, Input.ReadError(Jq.Value.pointAt("invalid json", name, stdin, e.offset, false, e.message)) ]
+    | None -> read
+
+
+type RunState =
+  { exitCode: Int64
+    last: Stdlib.Option.Option<Jq.Value.Value>
+    halted: Bool
+    /// The inputs not read yet: the main loop takes the next one, and so does `input`
+    pending: List<Input>
+    /// The file of the input read last, for input_filename
+    file: Stdlib.Option.Option<String> }
+
+
+/// Prints the outputs of one stream, and any error that ends it
+let printStream(o: Options, s: Jq.Eval.Stream, state: RunState): RunState =
+  match s with
+  | Done -> state
+  | Yield(out, rest) ->
+    let text = render(o, out.value)
+    let nul = Jq.Value.codepointText(0)
+    if o.nulSeparated && Stdlib.String.contains(text, nul) then
+      let _ = Stdlib.printErrorLine("jq-dark: cannot output a string containing NUL character: " + Jq.Value.goQuote(text))
+      { state with exitCode = 5 }
+    else
+      let _ =
+        if o.nulSeparated then Stdlib.print(text + nul)
+        else if o.joinOutput then Stdlib.print(text)
+        else Stdlib.printLine(text)
+      printStream(o, rest(()), { state with last = Option.Some(out.value) })
+  | Failed(Raised(v)) ->
+    let message =
+      match v with
+      | Text(m) -> m
+      | other -> Jq.Value.toJson(other)
+    let _ = Stdlib.printErrorLine("jq-dark: error: " + message)
+    { state with exitCode = 5 }
+  | Failed(Failure(message)) ->
+    let _ = Stdlib.printErrorLine("jq-dark: " + message)
+    { state with exitCode = 5 }
+  | Failed(BreakTo(_)) ->
+    let _ = Stdlib.printErrorLine("jq-dark: break")
+    { state with exitCode = 5 }
+  | Ask(CurrentFile, k) -> printStream(o, k(Jq.Eval.Answer.File(state.file)), state)
+  | Ask(NextInput, k) ->
+    match state.pending with
+    // past the last input there is no current file, as in gojq
+    | [] -> printStream(o, k(Jq.Eval.Answer.Input(Option.None)), { state with file = Option.None })
+    | [ReadError(e), ...rest] ->
+      let _ = Stdlib.printErrorLine("jq-dark: " + e)
+      printStream(o, s, { state with pending = rest, exitCode = 5 })
+    | [Value(v, name), ...rest] ->
+      printStream(o, k(Jq.Eval.Answer.Input(Option.Some(v))), { state with pending = rest, file = Option.Some(name) })
+  | Failed(Halted(code, shown)) ->
+    let _ =
+      match shown with
+      | Some(Text(m)) -> Stdlib.printError(m)
+      | Some(Null) -> ()
+      | Some(other) -> Stdlib.printErrorLine(Jq.Value.toJson(other))
+      | None -> ()
+    { state with exitCode = code, halted = true }
+
+
+/// Runs the program once per input not yet read (`input` may read some first), while no halt
+/// has stopped it
+let runAll(o: Options, program: Jq.Parser.Ast, env: Jq.Eval.Env, state: RunState): RunState =
+  match state.pending with
+  | [] -> state
+  | [ReadError(e), ...rest] ->
+    let _ = Stdlib.printErrorLine("jq-dark: " + e)
+    runAll(o, program, env, { state with pending = rest, exitCode = 5 })
+  | [Value(input, name), ...rest] ->
+    let after = printStream(o, Jq.Eval.eval(program, env, Jq.Eval.plain(input)), { state with pending = rest, file = Option.Some(name) })
+    if after.halted then after else runAll(o, program, env, after)
+
+
+let valuesOf(inputs: List<Input>): List<Jq.Value.Value> =
+  Stdlib.List.filterMap(inputs, fun i ->
+    match i with
+    | Value(v, _) -> Option.Some(v)
+    | ReadError(_) -> Option.None)
+
+
+/// <param env> with what <param deps> give: an include's definitions under their own names,
+/// an import's as ns::name, and a data module's values as $name and $name::name
+let withDeps(env: Jq.Eval.Env, deps: List<(Jq.Parser.Import * Jq.Modules.Dependency)>): Jq.Eval.Env =
+  Stdlib.List.fold(deps, env, fun (acc, pair) ->
+    let (imp, dep) = pair
+    match (imp.alias, dep) with
+    | (Some(alias), Data(values)) ->
+      let name = Stdlib.String.dropFirst(alias, 1)
+      let v = Jq.Value.Value.Array(values)
+      { acc with vars = acc.vars |> Stdlib.Dict.set(name, v) |> Stdlib.Dict.set(name + "::" + name, v) }
+    | (alias, Code(loaded)) ->
+      let empty = { env with vars = Dict {}, fns = Dict {}, labels = Dict {} }
+      let own = Jq.Eval.define(loaded.module.defs, withDeps(empty, loaded.deps))
+      // a module gives its own and its includes' definitions, not what it imports
+      let exported = Stdlib.Dict.filter(own.fns, fun (k, _) -> Stdlib.Bool.not(Stdlib.String.contains(k, "::")))
+      let renamed =
+        match alias with
+        | Some(ns) -> Stdlib.Dict.fromList(Stdlib.List.map(Stdlib.Dict.toList(exported), fun kv -> (ns + "::" + Stdlib.Tuple2.first(kv), Stdlib.Tuple2.second(kv))))
+        | None -> exported
+      { acc with fns = Stdlib.Dict.merge(acc.fns, renamed) }
+    | (None, Data(_)) -> acc)
+
+
+/// Prelude definitions this port implements natively instead
+val nativeOverrides: List<String> = [ "inputs" ]
+
+
+let baseEnv(): Result<Jq.Eval.Env, String> =
+  let defs = Jq.Parser.parseLibrary(Jq.Prelude.source)?
+  let kept = Stdlib.List.filter(defs, fun d -> Stdlib.Bool.not(Stdlib.List.contains(nativeOverrides, d.name)))
+  let library =
+    Stdlib.Dict.fromList(Stdlib.List.map(kept, fun d -> (d.name + "/" + Stdlib.display(Stdlib.List.length(d.params)), d)))
+  Result.Ok(
+    Jq.Eval.Env { vars = Dict {}, fns = Dict {}, labels = Dict {}, inputs = [], filename = Option.None, library = library })
+
+
+let main(args: List<String>): Int64 =
+  let withColors =
+    parseFlags(args, defaults, false)
+    |> Stdlib.Result.andThen(fun o ->
+      match Stdlib.Env.get("GOJQ_COLORS") with
+      | Some(spec) when spec != "" && o.color ->
+        Jq.Value.colorsFrom(spec) |> Stdlib.Result.map(fun colors -> { o with colors = colors })
+      | _ -> Result.Ok(o))
+  match withColors with
+  | Error(e) ->
+    let _ = Stdlib.printErrorLine("jq-dark: " + e)
+    flagErrorExit(e)
+  | Ok(o) ->
+    let source =
+      match o.queryFile with
+      | Some(file) -> readFile(file) |> Stdlib.Result.map(fun text -> (text, file))
+      | None -> Result.Ok((o.query |> Stdlib.Option.withDefault("."), "<arg>"))
+    match source with
+    | Error(e) ->
+      let _ = Stdlib.printErrorLine("jq-dark: " + e)
+      5
+    | Ok((query, queryName)) ->
+      match Jq.Parser.parseModule(query, true) with
+      | Error(e) ->
+        let message =
+          if Stdlib.String.startsWith(e.message, "missing query") then "compile error: " + e.message
+          else
+            let offset =
+              match e.at with
+              | Offset(n) -> n
+              | TokensLeft(_) -> 0
+            // a query from a file, or over several lines, is shown with line numbers
+            let numbered =
+              queryName != "<arg>" || Stdlib.String.contains(query, "\n") || Stdlib.String.contains(query, "\r")
+            Jq.Value.pointAt("invalid query", if numbered then queryName else query, query, offset + 1, numbered, e.message)
+        let _ = Stdlib.printErrorLine("jq-dark: " + message)
+        3
+      | Ok(m) ->
+        let body = m.body |> Stdlib.Option.withDefault(Jq.Parser.Ast.Identity)
+        let program = if Stdlib.List.isEmpty(m.defs) then body else Jq.Parser.Ast.Defs(m.defs, body)
+        let searchPaths = Jq.Modules.searchPathsFrom(o.libraryPaths)
+        match (baseEnv(), Jq.Modules.loadImports(m.imports, "", searchPaths)) with
+        | (Error(e), _) ->
+          let _ = Stdlib.printErrorLine("jq-dark: builtin.jq: " + e)
+          3
+        | (_, Error(e)) ->
+          let _ = Stdlib.printErrorLine("jq-dark: " + e)
+          3
+        | (Ok(plainBase), Ok(deps)) ->
+          // a data import beats an --argjson of the same name, as in gojq
+          let withNamed = { plainBase with vars = o.named }
+          let base = withDeps(withNamed, deps)
+          let scope =
+            Jq.Check.Scope
+              { vars = [ "ARGS", ...Stdlib.Dict.keys(base.vars) ]
+                fns = Stdlib.Dict.keys(base.fns)
+                labels = [] }
+          match Jq.Check.check(program, scope, base.library) with
+          | Error(e) ->
+            let _ = Stdlib.printErrorLine("jq-dark: compile error: " + e)
+            3
+          | Ok(_) ->
+            let argsValue =
+              Jq.Value.Value.Object(
+                Stdlib.Dict.fromList(
+                  [ ("positional", Jq.Value.Value.Array(o.positional))
+                    ("named", Jq.Value.Value.Object(o.named)) ]))
+            let paths = Jq.Value.Value.Array(Stdlib.List.map(searchPaths, fun p -> Jq.Value.Value.Text(p)))
+            let vars = base.vars |> Stdlib.Dict.set("ARGS", argsValue) |> Stdlib.Dict.set(Jq.Eval.libraryPathsVar, paths)
+            let env = { base with vars = vars }
+            let inputs = gatherInputs(o)
+            let start = RunState { exitCode = 0, last = Option.None, halted = false, pending = inputs, file = Option.None }
+            let final =
+              if o.nullInput then printStream(o, Jq.Eval.eval(program, env, Jq.Eval.plain(Jq.Value.Value.Null)), start)
+              else runAll(o, program, env, start)
+            if final.halted || final.exitCode != 0 then
+              final.exitCode
+            else if o.exitStatus then
+              match final.last with
+              | None -> 4
+              | Some(v) -> if Jq.Value.truthy(v) then 0 else 1
+            else
+              0

@@ -1,0 +1,197 @@
+// Finding and reading jq modules for import and include, as gojq's module loader does: a
+// module "m" is m.jq (or m.json for data) in a search directory, or m/m.jq there. A module's
+// own `search` metadata is relative to the module's directory and is looked in first.
+// This reads and parses; Jq.Cli turns what it reads into definitions.
+
+type Dependency =
+  /// A jq module, parsed, with what it depends on in turn
+  | Code(Loaded)
+  /// A JSON module: every value in the file
+  | Data(List<Jq.Value.Value>)
+
+
+type Loaded =
+  { path: String
+    module: Jq.Parser.Module
+    deps: List<(Jq.Parser.Import * Dependency)> }
+
+
+// ---------------------------------------------------------------------------
+// Paths
+
+/// <param path> with `.` and empty segments dropped and `..` taken back, as Go's filepath.Clean
+let cleanPath(path: String): String =
+  let absolute = Stdlib.String.startsWith(path, "/")
+  let kept =
+    Stdlib.List.fold(Stdlib.String.split(path, "/"), [], fun (acc, segment) ->
+      match segment with
+      | "" -> acc
+      | "." -> acc
+      | ".." ->
+        match acc with
+        | [last, ...rest] when last != ".." -> rest
+        | _ -> if absolute then acc else ["..", ...acc]
+      | s -> [s, ...acc])
+  let joined = Stdlib.String.join(Stdlib.List.reverse(kept), "/")
+  if absolute then "/" + joined else if joined == "" then "." else joined
+
+
+let joinPath(dir: String, name: String): String =
+  if dir == "" then cleanPath(name) else cleanPath(dir + "/" + name)
+
+
+let dirOf(path: String): String =
+  let parts = Stdlib.String.split(path, "/")
+  match parts with
+  | [_] -> ""
+  | _ -> Stdlib.String.join(Stdlib.List.dropLast(parts), "/")
+
+
+let baseOf(path: String): String =
+  Stdlib.String.split(path, "/") |> Stdlib.List.last |> Stdlib.Option.withDefault(path)
+
+
+/// gojq's resolvePath: absolute as is, `~/` under the home directory, anything else under
+/// <param dir>. `$ORIGIN/`, the executable's directory, has no meaning here and resolves to nothing
+let resolvePath(path: String, dir: String): Stdlib.Option.Option<String> =
+  if Stdlib.String.startsWith(path, "/") then Option.Some(path)
+  else if Stdlib.String.startsWith(path, "~/") then
+    Stdlib.Env.get("HOME") |> Stdlib.Option.map(fun home -> joinPath(home, Stdlib.String.dropFirst(path, 2)))
+  else if Stdlib.String.startsWith(path, "$ORIGIN/") then Option.None
+  else Option.Some(joinPath(dir, path))
+
+
+/// Where to look when no -L is given, as gojq
+val defaultSearchPaths: List<String> = [ "~/.jq", "$ORIGIN/../lib/gojq", "$ORIGIN/../lib" ]
+
+
+let searchPathsFrom(given: List<String>): List<String> =
+  let paths = if Stdlib.List.isEmpty(given) then defaultSearchPaths else given
+  Stdlib.List.filterMap(paths, fun p -> resolvePath(p, ""))
+
+
+// ---------------------------------------------------------------------------
+// Finding and reading
+
+/// The file for module <param name> and its text: the metadata's `search` first, then the
+/// search paths, each as name<ext> and then name/base<ext>
+let find(
+  name: String,
+  ext: String,
+  searchPaths: List<String>,
+  meta: Dict<String, Jq.Value.Value>)
+  : Result<(String * String), String> =
+  let first =
+    match Stdlib.Dict.get(meta, "search") with
+    | Some(Text(p)) -> [ p ]
+    | _ -> []
+  let candidates =
+    Stdlib.List.flatten(
+      Stdlib.List.map([ ...first, ...searchPaths ], fun base ->
+        [ joinPath(base, name + ext), joinPath(joinPath(base, name), baseOf(name) + ext) ]))
+  readFirst(candidates) |> Stdlib.Result.mapError(fun _ -> "module not found: " + Jq.Value.quote(name))
+
+
+let readFirst(paths: List<String>): Result<(String * String), Unit> =
+  match paths with
+  | [] -> Result.Error(())
+  | [path, ...rest] ->
+    match Stdlib.Cli.File.readText(path) with
+    | Ok(text) -> Result.Ok((path, text))
+    | Error(_) -> readFirst(rest)
+
+
+/// An import's metadata with its `search` made relative to <param dir>, the importing
+/// module's directory
+let resolveSearch(meta: Dict<String, Jq.Value.Value>, dir: String): Dict<String, Jq.Value.Value> =
+  match Stdlib.Dict.get(meta, "search") with
+  | Some(Text(p)) ->
+    match resolvePath(p, dir) with
+    | Some(resolved) -> Stdlib.Dict.set(meta, "search", Jq.Value.Value.Text(resolved))
+    | None -> Stdlib.Dict.remove(meta, "search")
+  | _ -> meta
+
+
+/// Everything <param imports> need, read; <param dir> is where the importing module is. An
+/// error is the message to show, prefixed as gojq prefixes it
+let loadImports(
+  imports: List<Jq.Parser.Import>,
+  dir: String,
+  searchPaths: List<String>)
+  : Result<List<(Jq.Parser.Import * Dependency)>, String> =
+  Stdlib.List.fold(imports, Result.Ok([]), fun (acc, imp) ->
+    match acc with
+    | Error(e) -> Result.Error(e)
+    | Ok(done) ->
+      let meta = resolveSearch(imp.meta, dir)
+      let isData =
+        match imp.alias with
+        | Some(a) -> Stdlib.String.startsWith(a, "$")
+        | None -> false
+      let dep =
+        if isData then
+          match find(imp.path, ".json", searchPaths, meta) with
+          | Error(e) -> Result.Error("compile error: " + e)
+          | Ok((path, text)) ->
+            match Jq.Value.parseStream(text) with
+            | (values, None) -> Result.Ok(Dependency.Data(values))
+            | (_, Some(err)) ->
+              Result.Error("compile error: " + Jq.Value.pointAt("invalid json", path, text, err.offset, false, err.message))
+        else
+          match find(imp.path, ".jq", searchPaths, meta) with
+          | Error(e) -> Result.Error("compile error: " + e)
+          | Ok((path, text)) -> load(path, text, searchPaths) |> Stdlib.Result.map(fun l -> Dependency.Code(l))
+      match dep with
+      | Ok(d) -> Result.Ok([ ...done, ({ imp with meta = meta }, d) ])
+      | Error(e) -> Result.Error(e))
+
+
+/// A module file, parsed, with its dependencies read
+let load(path: String, text: String, searchPaths: List<String>): Result<Loaded, String> =
+  match Jq.Parser.parseModule(text, false) with
+  | Error(e) ->
+    let offset =
+      match e.at with
+      | Offset(n) -> n
+      | TokensLeft(_) -> 0
+    Result.Error(Jq.Value.pointAt("invalid query", path, text, offset + 1, true, e.message))
+  | Ok(m) ->
+    loadImports(m.imports, dirOf(path), searchPaths)
+    |> Stdlib.Result.map(fun deps -> Loaded { path = path, module = m, deps = deps })
+
+
+// ---------------------------------------------------------------------------
+
+/// modulemeta: a module's metadata, with its definitions and what it imports
+let meta(name: String, searchPaths: List<String>): Result<Jq.Value.Value, String> =
+  match find(name, ".jq", searchPaths, Dict {}) with
+  | Error(e) -> Result.Error(e)
+  | Ok((path, text)) ->
+    match Jq.Parser.parseModule(text, false) with
+    | Error(e) -> Result.Error(e.message)
+    | Ok(m) ->
+      let defs =
+        Stdlib.List.map(m.defs, fun d ->
+          Jq.Value.Value.Text(d.name + "/" + Stdlib.display(Stdlib.List.length(d.params))))
+      let deps =
+        Stdlib.List.map(m.imports, fun imp ->
+          let isData =
+            match imp.alias with
+            | Some(a) -> Stdlib.String.startsWith(a, "$")
+            | None -> false
+          let base =
+            imp.meta
+            |> Stdlib.Dict.set("relpath", Jq.Value.Value.Text(imp.path))
+            |> Stdlib.Dict.set("is_data", Jq.Value.Value.Boolean(isData))
+          let withAlias =
+            match imp.alias with
+            | Some(a) ->
+              let bare = if isData then Stdlib.String.dropFirst(a, 1) else a
+              Stdlib.Dict.set(base, "as", Jq.Value.Value.Text(bare))
+            | None -> base
+          Jq.Value.Value.Object(withAlias))
+      Result.Ok(
+        Jq.Value.Value.Object(
+          m.meta
+          |> Stdlib.Dict.set("defs", Jq.Value.Value.Array(defs))
+          |> Stdlib.Dict.set("deps", Jq.Value.Value.Array(deps))))

@@ -1,0 +1,1303 @@
+// jq's built-in functions that take values and give one value back. The evaluator
+// works out every combination of the arguments first; each call here sees plain values.
+// An Error is the message jq raises, as a value.
+
+type NativeResult = Result<Jq.Value.Value, Jq.Value.Value>
+
+
+let fail(message: String): NativeResult = Result.Error(Jq.Value.Value.Text(message))
+
+let ok(v: Jq.Value.Value): NativeResult = Result.Ok(v)
+
+/// A Float result
+let num(n: Float64): NativeResult = Result.Ok(Jq.Value.float(n))
+
+/// A whole-number result
+let intResult(i: Int64): NativeResult = Result.Ok(Jq.Value.int(i))
+
+let bigResult(b: BigInt): NativeResult = Result.Ok(Jq.Value.Value.Number(Jq.Value.ofBig(b)))
+
+/// <param n> as a Float64, for the functions that work in floating point
+let fl(n: Jq.Value.Num): Float64 = Jq.Value.toFloat(n)
+
+let text(s: String): NativeResult = Result.Ok(Jq.Value.Value.Text(s))
+
+let bool(b: Bool): NativeResult = Result.Ok(Jq.Value.Value.Boolean(b))
+
+
+/// {{length cannot be applied to: boolean (true)}}
+let cannotApply(name: String, v: Jq.Value.Value): NativeResult =
+  fail(name + " cannot be applied to: " + Jq.Value.typePreview(v))
+
+
+/// {{has("a") cannot be applied to: number (1)}}
+let cannotApply1(name: String, arg: Jq.Value.Value, v: Jq.Value.Value): NativeResult =
+  fail(name + "(" + Jq.Value.preview(arg) + ") cannot be applied to: " + Jq.Value.typePreview(v))
+
+
+let cannotApply2(
+  name: String,
+  a: Jq.Value.Value,
+  b: Jq.Value.Value,
+  v: Jq.Value.Value)
+  : NativeResult =
+  fail(
+    name + "(" + Jq.Value.preview(a) + "; " + Jq.Value.preview(b) + ") cannot be applied to: "
+    + Jq.Value.typePreview(v))
+
+
+// ---------------------------------------------------------------------------
+// Numbers
+
+let isWhole(f: Float64): Bool =
+  Stdlib.Float64.isFinite(f) && floorF(f) == f
+
+
+/// floor, kept a Float64 even past the Int64 range
+let floorF(f: Float64): Float64 =
+  if Stdlib.Bool.not(Stdlib.Float64.isFinite(f)) || Stdlib.abs(f) >= 4503599627370496.0 then f
+  else Stdlib.Int64.toFloat64(Stdlib.Float64.floor(f))
+
+
+/// ceil, keeping the sign of zero: ceil(-0.5) is -0
+let ceilF(f: Float64): Float64 =
+  if Stdlib.Bool.not(Stdlib.Float64.isFinite(f)) || Stdlib.abs(f) >= 4503599627370496.0 then f
+  else Stdlib.Math.copySign(Stdlib.Int64.toFloat64(Stdlib.Float64.ceiling(f)), f)
+
+
+let truncF(f: Float64): Float64 = if f < 0.0 then ceilF(f) else floorF(f)
+
+
+/// Half away from zero, as C's round
+let roundF(f: Float64): Float64 =
+  let t = truncF(f)
+  if Stdlib.abs(f - t) >= 0.5 then (if f < 0.0 then t - 1.0 else t + 1.0) else t
+
+
+/// Half to even, as C's rint, keeping the sign of a zero result (rint(-0.3) is -0)
+let rintF(f: Float64): Float64 = Stdlib.Math.copySign(rintUnsigned(f), f)
+
+
+let rintUnsigned(f: Float64): Float64 =
+  let fl = floorF(f)
+  let diff = f - fl
+  if diff < 0.5 then fl
+  else if diff > 0.5 then fl + 1.0
+  else if floorF(fl / 2.0) * 2.0 == fl then fl
+  else fl + 1.0
+
+
+/// gojq's ToInt: truncated toward zero, clamped to Int64, NaN the smallest
+let toInt(n: Jq.Value.Num): Int64 = Jq.Value.toInt(n)
+
+
+/// gojq's toIntFloor: a float floored first
+let toIntFloor(n: Jq.Value.Num): Int64 =
+  match Jq.Value.normalize(n) with
+  | Float(f) -> Jq.Value.floatToInt(floorF(f))
+  | other -> Jq.Value.toInt(other)
+
+
+/// gojq's toIntCeil: a float ceiled first; NaN and (-1, 0) are the largest int
+let toIntCeil(n: Jq.Value.Num): Int64 =
+  match Jq.Value.normalize(n) with
+  | Float(f) ->
+    if Stdlib.Float64.isNaN(f) || (f > -1.0 && f < 0.0) then Jq.Value.maxInt
+    else Jq.Value.floatToInt(ceilF(f))
+  | other -> Jq.Value.toInt(other)
+
+
+let nanToNone(o: Stdlib.Option.Option<Float64>): Float64 =
+  match o with
+  | Some(x) -> x
+  | None -> 0.0 / 0.0
+
+
+/// The functions of one number, by jq's name
+let math1(name: String, x: Float64): Stdlib.Option.Option<Float64> =
+  match name with
+  | "floor" -> Option.Some(floorF(x))
+  | "ceil" -> Option.Some(ceilF(x))
+  | "round" -> Option.Some(roundF(x))
+  | "trunc" -> Option.Some(truncF(x))
+  | "rint" -> Option.Some(rintF(x))
+  | "nearbyint" -> Option.Some(rintF(x))
+  | "fabs" -> Option.Some(Stdlib.abs(x))
+  | "sqrt" -> Option.Some(Stdlib.Float64.sqrt(x))
+  | "cbrt" -> Option.Some(Stdlib.Math.cbrt(x))
+  | "exp" -> Option.Some(Stdlib.Math.exp(x))
+  | "exp2" -> Option.Some(Stdlib.Math.exp2(x))
+  | "exp10" -> Option.Some(10.0 ** x)
+  | "expm1" -> Option.Some(Stdlib.Math.expMinusOne(x))
+  | "log" -> Option.Some(nanToNone(Stdlib.Math.log(x)))
+  | "log2" -> Option.Some(nanToNone(Stdlib.Math.log2(x)))
+  | "log10" -> Option.Some(nanToNone(Stdlib.Math.log10(x)))
+  | "log1p" -> Option.Some(nanToNone(Stdlib.Math.logOnePlus(x)))
+  | "logb" ->
+    match Stdlib.Float64.binaryExponent(x) with
+    | Some(e) -> Option.Some(Stdlib.Int64.toFloat64(e))
+    | None ->
+      if x == 0.0 then Option.Some(-1.0 / 0.0)
+      else if Stdlib.Float64.isNaN(x) then Option.Some(x)
+      else Option.Some(1.0 / 0.0)
+  | "significand" ->
+    match Stdlib.Float64.binaryExponent(x) with
+    | Some(e) -> Option.Some(Stdlib.Float64.scaleByPowerOfTwo(x, 0 - e))
+    | None -> Option.Some(x)
+  | "sin" -> Option.Some(Stdlib.Math.sin(x))
+  | "cos" -> Option.Some(Stdlib.Math.cos(x))
+  | "tan" -> Option.Some(Stdlib.Math.tan(x))
+  | "asin" -> Option.Some(nanToNone(Stdlib.Math.asin(x)))
+  | "acos" -> Option.Some(nanToNone(Stdlib.Math.acos(x)))
+  | "atan" -> Option.Some(Stdlib.Math.atan(x))
+  | "sinh" -> Option.Some(Stdlib.Math.sinh(x))
+  | "cosh" -> Option.Some(Stdlib.Math.cosh(x))
+  | "tanh" -> Option.Some(Stdlib.Math.tanh(x))
+  | "asinh" -> Option.Some(Stdlib.Math.asinh(x))
+  | "acosh" -> Option.Some(nanToNone(Stdlib.Math.acosh(x)))
+  | "atanh" -> Option.Some(nanToNone(Stdlib.Math.atanh(x)))
+  // Go's math package, ported in Jq.SpecialMath
+  | "gamma" -> Option.Some(Jq.SpecialMath.gamma(x))
+  | "tgamma" -> Option.Some(Jq.SpecialMath.gamma(x))
+  | "lgamma" -> Option.Some(Stdlib.Tuple2.first(Jq.SpecialMath.lgamma(x)))
+  | "erf" -> Option.Some(Jq.SpecialMath.erf(x))
+  | "erfc" -> Option.Some(Jq.SpecialMath.erfc(x))
+  | "j0" -> Option.Some(Jq.SpecialMath.j0(x))
+  | "j1" -> Option.Some(Jq.SpecialMath.j1(x))
+  | "y0" -> Option.Some(Jq.SpecialMath.y0(x))
+  | "y1" -> Option.Some(Jq.SpecialMath.y1(x))
+  | _ -> Option.None
+
+
+let math2(name: String, x: Float64, y: Float64): Stdlib.Option.Option<Float64> =
+  match name with
+  | "pow" -> Option.Some(x ** y)
+  | "atan2" -> Option.Some(Stdlib.Math.atan2(x, y))
+  | "fmod" -> Option.Some(Stdlib.Math.truncatedRemainder(x, y))
+  | "remainder" -> Option.Some(Stdlib.Math.remainder(x, y))
+  | "drem" ->
+    // a zero result takes the dividend's sign, as gojq's drem
+    let r = Stdlib.Math.remainder(x, y)
+    Option.Some(if r == 0.0 then Stdlib.Math.copySign(r, x) else r)
+  | "jn" -> Option.Some(Jq.SpecialMath.jqJn(x, y))
+  | "yn" -> Option.Some(Jq.SpecialMath.jqYn(x, y))
+  | "hypot" -> Option.Some(Stdlib.Math.hypot(x, y))
+  | "copysign" -> Option.Some(Stdlib.Math.copySign(x, y))
+  | "fmin" -> Option.Some(if Stdlib.Float64.isNaN(x) then y else if Stdlib.Float64.isNaN(y) then x else if x < y then x else y)
+  | "fmax" -> Option.Some(if Stdlib.Float64.isNaN(x) then y else if Stdlib.Float64.isNaN(y) then x else if x > y then x else y)
+  | "fdim" ->
+    Option.Some(
+      if Stdlib.Float64.isNaN(x) || Stdlib.Float64.isNaN(y) then 0.0 / 0.0
+      else if x > y then x - y
+      else 0.0)
+  | "ldexp" -> Option.Some(Stdlib.Float64.scaleByPowerOfTwo(x, Jq.Value.floatToInt(y)))
+  | "scalb" -> Option.Some(Stdlib.Float64.scaleByPowerOfTwo(x, Jq.Value.floatToInt(y)))
+  | "scalbln" -> Option.Some(Stdlib.Float64.scaleByPowerOfTwo(x, Jq.Value.floatToInt(y)))
+  | "nextafter" ->
+    Option.Some(
+      if Stdlib.Float64.isNaN(x) || Stdlib.Float64.isNaN(y) then 0.0 / 0.0
+      else if x < y then Stdlib.Float64.nextUp(x)
+      else if x > y then Stdlib.Float64.nextDown(x)
+      else y)
+  | "nexttoward" -> math2("nextafter", x, y)
+  | _ -> Option.None
+
+
+// ---------------------------------------------------------------------------
+// Arithmetic
+
+let addValues(a: Jq.Value.Value, b: Jq.Value.Value): NativeResult =
+  match (a, b) with
+  | (Null, _) -> ok(b)
+  | (_, Null) -> ok(a)
+  | (Number(x), Number(y)) -> arith("+", x, y)
+  | (Text(x), Text(y)) -> text(x + y)
+  | (Array(x), Array(y)) -> ok(Jq.Value.Value.Array([...x, ...y]))
+  | (Object(x), Object(y)) -> ok(Jq.Value.Value.Object(Stdlib.Dict.merge(x, y)))
+  | _ -> fail("cannot add: " + Jq.Value.typePreview(a) + " and " + Jq.Value.typePreview(b))
+
+
+/// Objects merged recursively, as `*` merges them
+let deepMerge(a: Dict<String, Jq.Value.Value>, b: Dict<String, Jq.Value.Value>): Dict<String, Jq.Value.Value> =
+  Stdlib.Dict.fold(b, a, fun (acc, k, v) ->
+    match (Stdlib.Dict.get(acc, k), v) with
+    | (Some(Object(x)), Object(y)) -> Stdlib.Dict.set(acc, k, Jq.Value.Value.Object(deepMerge(x, y)))
+    | _ -> Stdlib.Dict.set(acc, k, v))
+
+
+/// + - * on two numbers: exact for whole numbers, however large, Float64 otherwise
+let arith(op: String, a: Jq.Value.Num, b: Jq.Value.Num): NativeResult =
+  match (Jq.Value.toBig(a), Jq.Value.toBig(b)) with
+  | (Some(x), Some(y)) ->
+    match op with
+    | "+" -> bigResult(x + y)
+    | "-" -> bigResult(x - y)
+    | _ -> bigResult(x * y)
+  | _ ->
+    let x = fl(a)
+    let y = fl(b)
+    match op with
+    | "+" -> num(x + y)
+    | "-" -> num(x - y)
+    | _ -> num(x * y)
+
+
+/// -n, exact for whole numbers; a number from the input stays as written, its sign flipped
+let negate(n: Jq.Value.Num): NativeResult =
+  match n with
+  | Raw(t) ->
+    ok(Jq.Value.Value.Number(Jq.Value.Num.Raw(if Stdlib.String.startsWith(t, "-") then Stdlib.String.dropFirst(t, 1) else "-" + t)))
+  | _ ->
+    match Jq.Value.toBig(n) with
+    | Some(b) -> bigResult(0z - b)
+    | None -> num(0.0 - fl(n))
+
+
+/// |n|, as `length` and `abs` give it
+let absolute(n: Jq.Value.Num): NativeResult =
+  match n with
+  | Raw(t) -> ok(Jq.Value.Value.Number(Jq.Value.Num.Raw(if Stdlib.String.startsWith(t, "-") then Stdlib.String.dropFirst(t, 1) else t)))
+  | _ ->
+    match Jq.Value.toBig(n) with
+    | Some(b) -> bigResult(if b < 0z then 0z - b else b)
+    | None -> num(Stdlib.abs(fl(n)))
+
+
+let divide(a: Jq.Value.Value, b: Jq.Value.Value, x: Jq.Value.Num, y: Jq.Value.Num): NativeResult =
+  let byZero = fun _ -> fail("cannot divide " + Jq.Value.typePreview(a) + " by: " + Jq.Value.typePreview(b))
+  match (Jq.Value.toBig(x), Jq.Value.toBig(y)) with
+  | (Some(l), Some(r)) ->
+    if r == 0z then byZero(())
+    else
+      // whole when it divides exactly, a Float otherwise
+      match Stdlib.BigInt.checkedRemainder(l, r) with
+      | Ok(m) when m == 0z -> bigResult(l / r)
+      | _ -> num(fl(x) / fl(y))
+  | _ -> if fl(y) == 0.0 then byZero(()) else num(fl(x) / fl(y))
+
+
+let modulo(a: Jq.Value.Value, b: Jq.Value.Value, x: Jq.Value.Num, y: Jq.Value.Num): NativeResult =
+  let byZero = fun _ -> fail("cannot modulo " + Jq.Value.typePreview(a) + " by: " + Jq.Value.typePreview(b))
+  match (Jq.Value.toBig(x), Jq.Value.toBig(y)) with
+  | (Some(l), Some(r)) ->
+    // the sign of the dividend, as Go's %
+    match Stdlib.BigInt.checkedRemainder(l, r) with
+    | Ok(m) -> bigResult(m)
+    | Error(_) -> byZero(())
+  | _ ->
+    let xf = fl(x)
+    let yf = fl(y)
+    if Stdlib.Float64.isNaN(xf) || Stdlib.Float64.isNaN(yf) then num(0.0 / 0.0)
+    else
+      let ri = Jq.Value.floatToInt(yf)
+      if ri == 0 then byZero(())
+      else
+        match Stdlib.BigInt.checkedRemainder(Stdlib.BigInt.fromInt64(Jq.Value.floatToInt(xf)), Stdlib.BigInt.fromInt64(ri)) with
+        | Ok(m) -> bigResult(m)
+        | Error(_) -> byZero(())
+
+
+/// gojq's repeat: null below zero (and for NaN), otherwise the count truncated
+let repeatString(s: String, n: Float64): NativeResult =
+  if n < 0.0 || Stdlib.Float64.isNaN(n) then ok(Jq.Value.Value.Null)
+  else
+    let count = if n > 2147483647.0 then 2147483647 else Jq.Value.floatToInt(n)
+    if Stdlib.String.length(s) * count >= 2147483647 then
+      fail("repeat string result too large: " + Jq.Value.preview(Jq.Value.Value.Text(s)) + " * " + Jq.Value.numberText(n))
+    else
+      text(Stdlib.String.repeat(s, count))
+
+
+let binop(op: String, a: Jq.Value.Value, b: Jq.Value.Value): NativeResult =
+  match op with
+  | "+" -> addValues(a, b)
+  | "-" ->
+    match (a, b) with
+    | (Number(x), Number(y)) -> arith("-", x, y)
+    | (Array(x), Array(y)) ->
+      ok(Jq.Value.Value.Array(Stdlib.List.filter(x, fun item ->
+        Stdlib.Bool.not(Stdlib.List.any(y, fun other -> Jq.Value.equal(item, other))))))
+    | _ -> fail("cannot subtract: " + Jq.Value.typePreview(a) + " and " + Jq.Value.typePreview(b))
+  | "*" ->
+    match (a, b) with
+    | (Number(x), Number(y)) -> arith("*", x, y)
+    | (Text(s), Number(n)) -> repeatString(s, fl(n))
+    | (Number(n), Text(s)) -> repeatString(s, fl(n))
+    | (Object(x), Object(y)) -> ok(Jq.Value.Value.Object(deepMerge(x, y)))
+    | _ -> fail("cannot multiply: " + Jq.Value.typePreview(a) + " and " + Jq.Value.typePreview(b))
+  | "/" ->
+    match (a, b) with
+    | (Number(x), Number(y)) -> divide(a, b, x, y)
+    | (Text(x), Text(y)) -> splitString(x, y)
+    | _ -> fail("cannot divide: " + Jq.Value.typePreview(a) + " and " + Jq.Value.typePreview(b))
+  | "%" ->
+    match (a, b) with
+    | (Number(x), Number(y)) -> modulo(a, b, x, y)
+    | _ -> fail("cannot modulo: " + Jq.Value.typePreview(a) + " and " + Jq.Value.typePreview(b))
+  | "==" -> bool(Jq.Value.equal(a, b))
+  | "!=" -> bool(Stdlib.Bool.not(Jq.Value.equal(a, b)))
+  | "<" -> bool(Jq.Value.compare(a, b) < 0)
+  | "<=" -> bool(Jq.Value.compare(a, b) <= 0)
+  | ">" -> bool(Jq.Value.compare(a, b) > 0)
+  | ">=" -> bool(Jq.Value.compare(a, b) >= 0)
+  | _ -> fail("unknown operator " + op)
+
+
+// ---------------------------------------------------------------------------
+// Strings
+
+let splitString(s: String, sep: String): NativeResult =
+  let parts =
+    if s == "" then []
+    else if sep == "" then Stdlib.List.map(Stdlib.String.toList(s), fun c -> Stdlib.String.fromChar(c))
+    else Stdlib.String.split(s, sep)
+  ok(Jq.Value.Value.Array(Stdlib.List.map(parts, fun p -> Jq.Value.Value.Text(p))))
+
+
+let codepoints(s: String): List<Int64> =
+  Stdlib.List.flatten(Stdlib.List.map(Stdlib.String.toList(s), fun c ->
+    // a Char can hold several codepoints; split it through UTF-8 when it does
+    match Stdlib.Char.toCodepoint(c) with
+    | Some(cp) -> [Stdlib.UInt32.toInt64(cp)]
+    | None -> utf8Codepoints(Stdlib.String.fromChar(c))))
+
+
+/// Codepoints of <param s> read from its UTF-8 bytes
+let utf8Codepoints(s: String): List<Int64> =
+  decodeUtf8(Stdlib.List.map(Stdlib.Bytes.toList(Stdlib.Utf8.encode(s)), fun b -> Stdlib.UInt8.toInt64(b)), [])
+
+
+let decodeUtf8(bytes: List<Int64>, acc: List<Int64>): List<Int64> =
+  match bytes with
+  | [] -> Stdlib.List.reverse(acc)
+  | [b, ...rest] when b < 128 -> decodeUtf8(rest, [b, ...acc])
+  | [b, c, ...rest] when b < 224 -> decodeUtf8(rest, [(b - 192) * 64 + (c - 128), ...acc])
+  | [b, c, d, ...rest] when b < 240 ->
+    decodeUtf8(rest, [((b - 224) * 64 + (c - 128)) * 64 + (d - 128), ...acc])
+  | [b, c, d, e, ...rest] ->
+    decodeUtf8(rest, [(((b - 240) * 64 + (c - 128)) * 64 + (d - 128)) * 64 + (e - 128), ...acc])
+  | _ -> Stdlib.List.reverse(acc)
+
+
+let implode(v: Jq.Value.Value): NativeResult =
+  match v with
+  | Array(items) ->
+    let pieces =
+      Stdlib.List.map(items, fun item ->
+        match item with
+        | Number(n) ->
+          let code = toInt(n)
+          if code < 0 || code > 1114111 || (code >= 55296 && code <= 57343) then
+            Option.Some(Jq.Value.codepointText(65533))
+          else
+            Option.Some(Jq.Value.codepointText(code))
+        | _ -> Option.None)
+    if Stdlib.List.any(pieces, fun p -> p == Option.None) then
+      cannotApply("implode", v)
+    else
+      text(Stdlib.String.join(Stdlib.List.filterMap(pieces, fun p -> p), ""))
+  | _ -> cannotApply("implode", v)
+
+
+/// Go's unicode.IsSpace, which gojq's trim uses. A Char can be a cluster of codepoints (\r\n);
+/// it is space when they all are
+let isJqSpace(c: Char): Bool =
+  Stdlib.List.all(codepoints(Stdlib.String.fromChar(c)), fun code ->
+    code == 32 || (code >= 9 && code <= 13) || code == 133 || code == 160 || code == 5760
+    || (code >= 8192 && code <= 8202) || code == 8232 || code == 8233 || code == 8239
+    || code == 8287 || code == 12288)
+
+
+/// Every position at which <param needle> starts in <param hay>, both lists of codepoints
+let sublistIndices(hay: List<'a>, needle: List<'a>, at: Int64, acc: List<Int64>): List<Int64> =
+  let n = Stdlib.List.length(needle)
+  match hay with
+  | [] -> Stdlib.List.reverse(acc)
+  | [_, ...rest] ->
+    let found = n > 0 && Stdlib.List.take(hay, n) == needle
+    sublistIndices(rest, needle, at + 1, if found then [at, ...acc] else acc)
+
+
+let indices(v: Jq.Value.Value, x: Jq.Value.Value): NativeResult =
+  let toValues = fun found -> ok(Jq.Value.Value.Array(Stdlib.List.map(found, fun i -> Jq.Value.int(i))))
+  match (v, x) with
+  | (Null, _) -> ok(Jq.Value.Value.Null)
+  | (_, Null) -> ok(Jq.Value.Value.Null)
+  | (Text(s), Text(t)) ->
+    if t == "" then toValues([])
+    else toValues(sublistIndices(codepoints(s), codepoints(t), 0, []))
+  | (Array(_), Array([])) -> toValues([])
+  | (Array(items), Array(sub)) ->
+    toValues(sublistIndices(Stdlib.List.map(items, fun i -> Jq.Value.toJson(i)), Stdlib.List.map(sub, fun i -> Jq.Value.toJson(i)), 0, []))
+  | (Array(items), _) ->
+    toValues(Stdlib.List.filterMap(Stdlib.List.indexedMap(items, fun (i, item) -> (i, item)), fun ((i, item)) ->
+      if Jq.Value.equal(item, x) then Option.Some(i) else Option.None))
+  | _ -> cannotApply1("indices", x, v)
+
+
+let contains(a: Jq.Value.Value, b: Jq.Value.Value): Result<Bool, Jq.Value.Value> =
+  match (a, b) with
+  | (Object(x), Object(y)) ->
+    Stdlib.List.fold(Stdlib.Dict.toList(y), Result.Ok(true), fun (acc, (k, yv)) ->
+      match acc with
+      | Ok(true) ->
+        // inside an object a mismatch of types is not contained, not an error, as in gojq
+        match Stdlib.Dict.get(x, k) with
+        | Some(xv) -> Result.Ok(contains(xv, yv) == Result.Ok(true))
+        | None -> Result.Ok(false)
+      | other -> other)
+  | (Array(xs), Array(ys)) ->
+    Stdlib.List.fold(ys, Result.Ok(true), fun (acc, yv) ->
+      match acc with
+      | Ok(true) ->
+        Result.Ok(Stdlib.List.any(xs, fun xv ->
+          match contains(xv, yv) with
+          | Ok(found) -> found
+          | Error(_) -> false))
+      | other -> other)
+  | (Text(x), Text(y)) -> Result.Ok(Stdlib.String.contains(x, y))
+  | (Number(x), Number(y)) -> Result.Ok(Jq.Value.compareNums(x, y) == 0)
+  | _ ->
+    if Jq.Value.equal(a, b) then Result.Ok(true)
+    else
+      Result.Error(Jq.Value.Value.Text(
+        "contains(" + Jq.Value.preview(b) + ") cannot be applied to: " + Jq.Value.typePreview(a)))
+
+
+/// gojq's join: the values (an array's or an object's) added together with + after "", the
+/// separator between them and each number or boolean as JSON; so a separator that is not a
+/// string fails as + fails
+let joinStrings(v: Jq.Value.Value, sep: Jq.Value.Value): NativeResult =
+  let items =
+    match v with
+    | Array(xs) -> Option.Some(xs)
+    | Object(d) -> Option.Some(Stdlib.Dict.values(d))
+    | _ -> Option.None
+  match items with
+  | None -> cannotApply1("join", sep, v)
+  | Some([]) -> text("")
+  | Some(xs) ->
+    let pieces =
+      Stdlib.List.flatten(
+        Stdlib.List.indexedMap(xs, fun (i, x) ->
+          let shown =
+            match x with
+            | Number(_) -> Jq.Value.Value.Text(Jq.Value.toJson(x))
+            | Boolean(_) -> Jq.Value.Value.Text(Jq.Value.toJson(x))
+            | _ -> x
+          [ (if i == 0 then Jq.Value.Value.Text("") else sep), shown ]))
+    Stdlib.List.fold(pieces, ok(Jq.Value.Value.Null), fun (acc, piece) ->
+      match acc with
+      | Ok(sofar) -> addValues(sofar, piece)
+      | err -> err)
+
+
+// ---------------------------------------------------------------------------
+// Formats: @text @json @html @uri @csv @tsv @sh @base64 @base64d
+
+let toText(v: Jq.Value.Value): String =
+  match v with
+  | Text(s) -> s
+  | _ -> Jq.Value.toJson(v)
+
+
+let isUnreserved(b: Int64): Bool =
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+  || b == 45 || b == 95 || b == 46 || b == 126
+
+
+let percentEncode(s: String): String =
+  let bytes = Stdlib.Bytes.toList(Stdlib.Utf8.encode(s))
+  let pieces =
+    Stdlib.List.map(bytes, fun byte ->
+      let b = Stdlib.UInt8.toInt64(byte)
+      if isUnreserved(b) then Jq.Value.codepointText(b)
+      else "%" + Stdlib.String.toUppercase(Jq.Value.hexDigit(b / 16) + Jq.Value.hexDigit(b % 16)))
+  Stdlib.String.join(pieces, "")
+
+
+let csvField(format: String, v: Jq.Value.Value): Result<String, String> =
+  match v with
+  | Number(n) when Stdlib.Float64.isNaN(fl(n)) -> Result.Ok("")
+  | Number(_) -> Result.Ok(Jq.Value.toJson(v))
+  | Boolean(_) -> Result.Ok(Jq.Value.toJson(v))
+  | Null -> Result.Ok("")
+  | Text(raw) ->
+    let nul = Jq.Value.codepointText(0)
+    if format == "csv" then
+      let s = Stdlib.String.replaceAll(raw, nul, "\\0")
+      Result.Ok("\"" + Stdlib.String.replaceAll(s, "\"", "\"\"") + "\"")
+    else
+      // backslashes first, so the escapes added after are not escaped again
+      let escaped =
+        raw
+        |> Stdlib.String.replaceAll("\\", "\\\\")
+        |> Stdlib.String.replaceAll("\t", "\\t")
+        |> Stdlib.String.replaceAll("\n", "\\n")
+        |> Stdlib.String.replaceAll("\r", "\\r")
+        |> Stdlib.String.replaceAll(nul, "\\0")
+      Result.Ok(escaped)
+  | _ -> Result.Error("@" + format + " cannot format an array including: " + Jq.Value.typePreview(v))
+
+
+let shQuote(v: Jq.Value.Value): Result<String, String> =
+  match v with
+  | Text(raw) ->
+    let s = Stdlib.String.replaceAll(raw, Jq.Value.codepointText(0), "\\0")
+    Result.Ok("'" + Stdlib.String.replaceAll(s, "'", "'\\''") + "'")
+  | Array(_) -> Result.Error("@sh cannot format an array including: " + Jq.Value.typePreview(v))
+  | Object(_) -> Result.Error("@sh cannot format an array including: " + Jq.Value.typePreview(v))
+  | _ -> Result.Ok(Jq.Value.toJson(v))
+
+
+let collectStrings(results: List<Result<String, String>>, sep: String): NativeResult =
+  match Stdlib.List.filterMap(results, fun r -> match r with | Error(e) -> Option.Some(e) | Ok(_) -> Option.None) with
+  | [e, ..._] -> fail(e)
+  | [] -> text(Stdlib.String.join(Stdlib.List.filterMap(results, fun r -> Stdlib.Result.toOption(r)), sep))
+
+
+/// The index of the first item <param test> holds for, counting from <param at>
+let firstIndex(items: List<'a>, at: Int64, test: 'a -> Bool): Stdlib.Option.Option<Int64> =
+  match items with
+  | [] -> Option.None
+  | [x, ...rest] -> if test(x) then Option.Some(at) else firstIndex(rest, at + 1, test)
+
+
+let format(name: String, v: Jq.Value.Value): NativeResult =
+  match name with
+  | "text" -> text(toText(v))
+  | "json" -> text(Jq.Value.toJson(v))
+  | "html" ->
+    let escaped =
+      toText(v)
+      |> Stdlib.String.replaceAll("&", "&amp;")
+      |> Stdlib.String.replaceAll("<", "&lt;")
+      |> Stdlib.String.replaceAll(">", "&gt;")
+      |> Stdlib.String.replaceAll("'", "&apos;")
+      |> Stdlib.String.replaceAll("\"", "&quot;")
+    text(escaped)
+  | "uri" -> text(percentEncode(toText(v)))
+  | "csv" ->
+    match v with
+    | Array(items) -> collectStrings(Stdlib.List.map(items, fun i -> csvField("csv", i)), ",")
+    | _ -> fail("@csv cannot be applied to: " + Jq.Value.typePreview(v))
+  | "tsv" ->
+    match v with
+    | Array(items) -> collectStrings(Stdlib.List.map(items, fun i -> csvField("tsv", i)), "\t")
+    | _ -> fail("@tsv cannot be applied to: " + Jq.Value.typePreview(v))
+  | "sh" ->
+    match v with
+    | Array(items) -> collectStrings(Stdlib.List.map(items, fun i -> shQuote(i)), " ")
+    | _ -> collectStrings([shQuote(v)], " ")
+  | "base64" -> text(Stdlib.Base64.encodeText(toText(v)))
+  | "base64d" ->
+    // as gojq: everything from the first `=` dropped, the rest read without padding
+    let whole = toText(v)
+    let input = Stdlib.String.split(whole, "=") |> Stdlib.List.head |> Stdlib.Option.withDefault("")
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let chars = Stdlib.String.toList(input)
+    let badAt =
+      firstIndex(chars, 0, fun c -> Stdlib.Bool.not(Stdlib.String.contains(alphabet, Stdlib.String.fromChar(c))))
+    let illegal = fun at -> fail("@base64d cannot be applied to " + Jq.Value.preview(v) + ": illegal base64 data at input byte " + Stdlib.display(at))
+    match badAt with
+    | Some(at) -> illegal(at)
+    | None ->
+      let len = Stdlib.List.length(chars)
+      if len % 4 == 1 then illegal(len - 1)
+      else
+        let padded = input + Stdlib.String.repeat("=", (4 - len % 4) % 4)
+        match Stdlib.Base64.decode(padded) with
+        | Ok(bytes) -> text(Stdlib.Utf8.decodeWithReplacement(bytes))
+        | Error(_) -> illegal(0)
+  | _ -> fail("format not defined: @" + name)
+
+
+// ---------------------------------------------------------------------------
+// Paths
+
+let getpath(v: Jq.Value.Value, path: List<Jq.Value.Value>): NativeResult =
+  match path with
+  | [] -> ok(v)
+  | [key, ...rest] ->
+    match index(v, key) with
+    | Ok(inner) -> getpath(inner, rest)
+    | Error(e) ->
+      match v with
+      | Null -> ok(Jq.Value.Value.Null)
+      | _ -> Result.Error(e)
+
+
+/// `v[key]`: a field, an element, a slice ({start, end}) or the indices of a subarray
+let index(v: Jq.Value.Value, key: Jq.Value.Value): NativeResult =
+  match (v, key) with
+  | (Object(d), Text(k)) -> ok(Stdlib.Dict.get(d, k) |> Stdlib.Option.withDefault(Jq.Value.Value.Null))
+  | (Null, Text(_)) -> ok(Jq.Value.Value.Null)
+  | (Null, Number(_)) -> ok(Jq.Value.Value.Null)
+  | (Null, Null) -> ok(Jq.Value.Value.Null)
+  | (Null, Object(_)) -> ok(Jq.Value.Value.Null)
+  | (Array(items), Number(n)) ->
+    let at = clampIndex(toInt(n), -1, Stdlib.List.length(items))
+    ok(Stdlib.List.getAt(items, at) |> Stdlib.Option.withDefault(Jq.Value.Value.Null))
+  | (Text(s), Number(n)) ->
+    let cps = codepoints(s)
+    let at = clampIndex(toInt(n), -1, Stdlib.List.length(cps))
+    match Stdlib.List.getAt(cps, at) with
+    | Some(c) -> text(Jq.Value.codepointText(c))
+    | None -> ok(Jq.Value.Value.Null)
+  | (Array(_), Object(bounds)) -> sliceWith(v, bounds)
+  | (Text(_), Object(bounds)) -> sliceWith(v, bounds)
+  | (Array(_), Array(_)) -> indices(v, key)
+  | (_, Text(_)) -> fail("expected an object but got: " + Jq.Value.typePreview(v))
+  | (_, Number(_)) -> fail("expected an array but got: " + Jq.Value.typePreview(v))
+  | (_, Array(_)) -> fail("expected an array but got: " + Jq.Value.typePreview(v))
+  | (_, Object(_)) -> fail("expected an array but got: " + Jq.Value.typePreview(v))
+  | (Array(_), _) ->
+    fail("expected a number for indexing an array but got: " + Jq.Value.typePreview(key))
+  | (Text(_), _) ->
+    fail("expected a number for indexing a string but got: " + Jq.Value.typePreview(key))
+  | _ -> fail("expected a string for object key but got: " + Jq.Value.typePreview(key))
+
+
+/// gojq's clampIndex: a negative index counts from the end, then it is held within range
+let clampIndex(i: Int64, lowest: Int64, highest: Int64): Int64 =
+  let fromEnd = if i < 0 then i + highest else i
+  if fromEnd < lowest then lowest else if fromEnd < highest then fromEnd else highest
+
+
+let sliceWith(v: Jq.Value.Value, bounds: Dict<String, Jq.Value.Value>): NativeResult =
+  match (Stdlib.Dict.get(bounds, "start"), Stdlib.Dict.get(bounds, "end")) with
+  | (Some(start), Some(finish)) -> slice(v, start, finish)
+  | _ ->
+    fail("expected \"start\" and \"end\" for slicing but got: " + Jq.Value.typePreview(Jq.Value.Value.Object(bounds)))
+
+
+/// Clamped start and end indices of a slice over <param len> items
+/// As gojq: the start floored, the end ceiled, NaN or an end in (-1, 0) meaning the end,
+/// and the end held at or after the start
+let sliceBounds(len: Int64, start: Jq.Value.Value, finish: Jq.Value.Value): Result<(Int64 * Int64), Jq.Value.Value> =
+  sliceBoundsOf("an array", len, start, finish)
+
+
+/// sliceBounds, naming what is sliced (an array or a string) in its error
+let sliceBoundsOf(what: String, len: Int64, start: Jq.Value.Value, finish: Jq.Value.Value): Result<(Int64 * Int64), Jq.Value.Value> =
+  let notNumber = fun bound ->
+    Result.Error(Jq.Value.Value.Text("expected a number for indexing " + what + " but got: " + Jq.Value.typePreview(bound)))
+  let s =
+    match start with
+    | Null -> Result.Ok(0)
+    | Number(n) -> Result.Ok(clampIndex(toIntFloor(n), 0, len))
+    | other -> notNumber(other)
+  match s with
+  | Error(err) -> Result.Error(err)
+  | Ok(from) ->
+    match finish with
+    | Null -> Result.Ok((from, len))
+    | Number(n) ->
+      let upto = clampIndex(toIntCeil(n), from, len)
+      Result.Ok((from, upto))
+    | other -> notNumber(other)
+
+
+let slice(v: Jq.Value.Value, start: Jq.Value.Value, finish: Jq.Value.Value): NativeResult =
+  match v with
+  | Null -> ok(Jq.Value.Value.Null)
+  | Array(items) ->
+    match sliceBounds(Stdlib.List.length(items), start, finish) with
+    | Ok((s, e)) -> ok(Jq.Value.Value.Array(Stdlib.List.take(Stdlib.List.drop(items, s), e - s)))
+    | Error(err) -> Result.Error(err)
+  | Text(str) ->
+    let cps = codepoints(str)
+    match sliceBoundsOf("a string", Stdlib.List.length(cps), start, finish) with
+    | Ok((s, e)) ->
+      let piece = Stdlib.List.take(Stdlib.List.drop(cps, s), e - s)
+      text(Stdlib.String.join(Stdlib.List.map(piece, fun c -> Jq.Value.codepointText(c)), ""))
+    | Error(err) -> Result.Error(err)
+  | _ -> fail("cannot slice: " + Jq.Value.typePreview(v))
+
+
+let setpath(v: Jq.Value.Value, path: List<Jq.Value.Value>, newValue: Jq.Value.Value): NativeResult =
+  match path with
+  | [] -> ok(newValue)
+  | [key, ...rest] ->
+    match (v, key) with
+    | (Object(d), Text(k)) ->
+      let current = Stdlib.Dict.get(d, k) |> Stdlib.Option.withDefault(Jq.Value.Value.Null)
+      match setpath(current, rest, newValue) with
+      | Ok(updated) -> ok(Jq.Value.Value.Object(Stdlib.Dict.set(d, k, updated)))
+      | Error(e) -> Result.Error(e)
+    | (Null, Text(k)) ->
+      match setpath(Jq.Value.Value.Null, rest, newValue) with
+      | Ok(updated) -> ok(Jq.Value.Value.Object(Stdlib.Dict.singleton(k, updated)))
+      | Error(e) -> Result.Error(e)
+    | (Array(items), Number(n)) -> setIndex(items, n, rest, newValue)
+    | (Null, Number(n)) -> setIndex([], n, rest, newValue)
+    | (Array(items), Object(bounds)) -> setSlice(items, bounds, rest, newValue)
+    | (Null, Object(bounds)) -> setSlice([], bounds, rest, newValue)
+    // as gojq: a string key wants an object, a number or slice an array
+    | (_, Text(_)) -> fail("expected an object but got: " + Jq.Value.typePreview(v))
+    | (_, Number(_)) -> fail("expected an array but got: " + Jq.Value.typePreview(v))
+    | (Object(_), Object(_)) -> fail("expected an array but got: " + Jq.Value.typePreview(v))
+    | (Object(_), _) -> fail("expected a string for object key but got: " + Jq.Value.typePreview(key))
+    | (Array(_), _) -> fail("expected a number for indexing an array but got: " + Jq.Value.typePreview(key))
+    | _ -> fail("expected an array but got: " + Jq.Value.typePreview(v))
+
+
+let setIndex(
+  items: List<Jq.Value.Value>,
+  n: Jq.Value.Num,
+  rest: List<Jq.Value.Value>,
+  newValue: Jq.Value.Value)
+  : NativeResult =
+  let len = Stdlib.List.length(items)
+  let i = toIntFloor(n)
+  let at = if i < 0 then len + i else i
+  if at < 0 then
+    fail("array index should not be negative: " + Jq.Value.numText(n))
+  else if at > 536870911 then
+    fail("array index too large: " + Jq.Value.numText(n))
+  else
+    let current = Stdlib.List.getAt(items, at) |> Stdlib.Option.withDefault(Jq.Value.Value.Null)
+    match setpath(current, rest, newValue) with
+    | Error(e) -> Result.Error(e)
+    | Ok(updated) ->
+      // setAt and append are O(log n) on Dark's lists; rebuilding the list per element made
+      // `.[] = 1` on a large array quadratic
+      if at < len then
+        ok(Jq.Value.Value.Array(Stdlib.List.setAt(items, at, updated) |> Stdlib.Result.withDefault(items)))
+      else if at == len then
+        ok(Jq.Value.Value.Array(Stdlib.List.append(items, updated)))
+      else
+        ok(Jq.Value.Value.Array([...items, ...Stdlib.List.repeat(at - len, Jq.Value.Value.Null), updated]))
+
+
+let setSlice(
+  items: List<Jq.Value.Value>,
+  bounds: Dict<String, Jq.Value.Value>,
+  rest: List<Jq.Value.Value>,
+  newValue: Jq.Value.Value)
+  : NativeResult =
+  let start = Stdlib.Dict.get(bounds, "start") |> Stdlib.Option.withDefault(Jq.Value.Value.Null)
+  let finish = Stdlib.Dict.get(bounds, "end") |> Stdlib.Option.withDefault(Jq.Value.Value.Null)
+  if Stdlib.Bool.not(Stdlib.Dict.containsKey(bounds, "start") && Stdlib.Dict.containsKey(bounds, "end")) then
+    fail("expected \"start\" and \"end\" for slicing but got: " + Jq.Value.typePreview(Jq.Value.Value.Object(bounds)))
+  else
+    match sliceBounds(Stdlib.List.length(items), start, finish) with
+    | Error(e) -> Result.Error(e)
+    | Ok((s, e)) ->
+      let current = Jq.Value.Value.Array(Stdlib.List.take(Stdlib.List.drop(items, s), e - s))
+      match setpath(current, rest, newValue) with
+      | Error(err) -> Result.Error(err)
+      | Ok(Array(replacement)) ->
+        ok(Jq.Value.Value.Array(Stdlib.List.flatten([ Stdlib.List.take(items, s), replacement, Stdlib.List.drop(items, e) ])))
+      | Ok(other) -> fail("expected an array but got: " + Jq.Value.typePreview(other))
+
+
+// delpaths, as gojq does it: every path's target is first replaced by a mark, ancestors
+// first, so no deletion shifts the indices of a later path; then one pass drops the marks.
+
+/// What a deleted value is replaced by until the marks are swept away. Private-use characters,
+/// so no string jq reads or builds is ever mistaken for it
+let deletedMark(): Jq.Value.Value =
+  Jq.Value.Value.Text(Jq.Value.codepointText(1114109) + "jq-dark deleted" + Jq.Value.codepointText(1114109))
+
+
+let isDeleted(v: Jq.Value.Value): Bool = v == deletedMark()
+
+
+let delpaths(v: Jq.Value.Value, paths: Jq.Value.Value): NativeResult =
+  match paths with
+  | Array(raw) ->
+    // ancestors before descendants: [a] sorts before [a, b]
+    let sorted = Jq.Value.sort(raw)
+    let marked =
+      Stdlib.List.fold(sorted, ok(v), fun (acc, p) ->
+        match (acc, p) with
+        | (Ok(current), Array(path)) -> markDeleted(current, path)
+        | (Ok(_), other) -> fail("expected an array but got: " + Jq.Value.typePreview(other))
+        | (err, _) -> err)
+    marked |> Stdlib.Result.map(fun m -> sweepDeleted(m))
+  | _ -> cannotApply1("delpaths", paths, v)
+
+
+/// gojq's update with the empty mark: the value at <param path> marked deleted. Inside a value
+/// already marked, or at a key or index that is not there, there is nothing to do
+let markDeleted(v: Jq.Value.Value, path: List<Jq.Value.Value>): NativeResult =
+  match path with
+  | [] -> ok(deletedMark())
+  | [key, ...rest] ->
+    if isDeleted(v) then ok(v)
+    else
+      match (key, v) with
+      | (Text(k), Null) -> ok(v)
+      | (Text(k), Object(d)) ->
+        match Stdlib.Dict.get(d, k) with
+        | None -> ok(v)
+        | Some(child) ->
+          markDeleted(child, rest) |> Stdlib.Result.map(fun u -> Jq.Value.Value.Object(Stdlib.Dict.set(d, k, u)))
+      | (Text(_), _) -> fail("expected an object but got: " + Jq.Value.typePreview(v))
+      | (Number(_), Null) -> ok(v)
+      | (Number(n), Array(items)) ->
+        let at = clampIndex(toInt(n), -1, Stdlib.List.length(items))
+        match Stdlib.List.getAt(items, at) with
+        | None -> ok(v)
+        | Some(child) ->
+          markDeleted(child, rest)
+          |> Stdlib.Result.map(fun u -> Jq.Value.Value.Array(Stdlib.List.setAt(items, at, u) |> Stdlib.Result.withDefault(items)))
+      | (Number(_), _) -> fail("expected an array but got: " + Jq.Value.typePreview(v))
+      | (Object(_), Null) -> ok(v)
+      | (Object(bounds), Array(items)) -> markSlice(items, bounds, rest)
+      | (Object(_), _) -> fail("expected an array but got: " + Jq.Value.typePreview(v))
+      | (_, Array(_)) -> fail("expected a number for indexing an array but got: " + Jq.Value.typePreview(key))
+      | _ -> fail("expected a string for object key but got: " + Jq.Value.typePreview(key))
+
+
+let markSlice(items: List<Jq.Value.Value>, bounds: Dict<String, Jq.Value.Value>, rest: List<Jq.Value.Value>): NativeResult =
+  if Stdlib.Bool.not(Stdlib.Dict.containsKey(bounds, "start") && Stdlib.Dict.containsKey(bounds, "end")) then
+    fail("expected \"start\" and \"end\" for slicing but got: " + Jq.Value.typePreview(Jq.Value.Value.Object(bounds)))
+  else
+    let start = Stdlib.Dict.get(bounds, "start") |> Stdlib.Option.withDefault(Jq.Value.Value.Null)
+    let finish = Stdlib.Dict.get(bounds, "end") |> Stdlib.Option.withDefault(Jq.Value.Value.Null)
+    match sliceBounds(Stdlib.List.length(items), start, finish) with
+    | Error(e) -> Result.Error(e)
+    | Ok((s, e)) ->
+      if s == e then ok(Jq.Value.Value.Array(items))
+      else
+        let middle = Stdlib.List.take(Stdlib.List.drop(items, s), e - s)
+        // written back element by element (O(log n) each) when the slice keeps its length,
+        // so deleting many one-element slices of a large array is not quadratic
+        let writeBack = fun replacement ->
+          Stdlib.List.fold(Stdlib.List.indexedMap(replacement, fun (i, x) -> (i, x)), items, fun (acc, pair) ->
+            let (i, x) = pair
+            Stdlib.List.setAt(acc, s + i, x) |> Stdlib.Result.withDefault(acc))
+        match markDeleted(Jq.Value.Value.Array(middle), rest) with
+        | Error(err) -> Result.Error(err)
+        | Ok(Array(u)) when Stdlib.List.length(u) == e - s -> ok(Jq.Value.Value.Array(writeBack(u)))
+        | Ok(Array(u)) ->
+          ok(Jq.Value.Value.Array([...Stdlib.List.take(items, s), ...u, ...Stdlib.List.drop(items, e)]))
+        | Ok(u) when isDeleted(u) -> ok(Jq.Value.Value.Array(writeBack(Stdlib.List.repeat(e - s, u))))
+        | Ok(u) -> fail("expected an array but got: " + Jq.Value.typePreview(u))
+
+
+/// gojq's deleteEmpty: every marked value dropped, and a marked whole value made null
+let sweepDeleted(v: Jq.Value.Value): Jq.Value.Value =
+  if isDeleted(v) then Jq.Value.Value.Null
+  else
+    match v with
+    | Object(d) ->
+      Jq.Value.Value.Object(
+        Stdlib.Dict.fromList(
+          Stdlib.List.filterMap(Stdlib.Dict.toList(d), fun pair ->
+            let (k, x) = pair
+            if isDeleted(x) then Option.None else Option.Some((k, sweepDeleted(x))))))
+    | Array(items) ->
+      Jq.Value.Value.Array(
+        Stdlib.List.filterMap(items, fun x -> if isDeleted(x) then Option.None else Option.Some(sweepDeleted(x))))
+    | _ -> v
+
+
+/// gojq's form for a path function that failed part way: the call, what it was applied to, why
+let appliedError(call: String, input: Jq.Value.Value, r: NativeResult): NativeResult =
+  r
+  |> Stdlib.Result.mapError(fun e ->
+    match e with
+    | Text(m) -> Jq.Value.Value.Text(call + " cannot be applied to " + Jq.Value.preview(input) + ": " + m)
+    | other -> other)
+
+
+// ---------------------------------------------------------------------------
+// Collections
+
+let keysOf(v: Jq.Value.Value): NativeResult =
+  match v with
+  | Object(d) -> ok(Jq.Value.Value.Array(Stdlib.List.map(Stdlib.Dict.keys(d), fun k -> Jq.Value.Value.Text(k))))
+  | Array(items) ->
+    ok(Jq.Value.Value.Array(Stdlib.List.indexedMap(items, fun (i, _) -> Jq.Value.int(i))))
+  | _ -> cannotApply("keys", v)
+
+
+let lengthOf(v: Jq.Value.Value): NativeResult =
+  match v with
+  | Null -> intResult(0)
+  | Boolean(_) -> cannotApply("length", v)
+  | Number(n) -> absolute(n)
+  | Text(s) -> intResult(Stdlib.List.length(codepoints(s)))
+  | Array(items) -> intResult(Stdlib.List.length(items))
+  | Object(d) -> intResult(Stdlib.Dict.size(d))
+
+
+let flattenDepth(items: List<Jq.Value.Value>, depth: Float64): List<Jq.Value.Value> =
+  Stdlib.List.flatten(Stdlib.List.map(items, fun item ->
+    match item with
+    // as gojq: down until the depth is exactly 0, so a fractional depth never stops
+    | Array(inner) when depth != 0.0 -> flattenDepth(inner, depth - 1.0)
+    | _ -> [item]))
+
+
+/// Pairs each item with its sort key, from the array of keys `_sort_by` and friends get
+let keyed(v: Jq.Value.Value, keys: Jq.Value.Value): Result<List<(Jq.Value.Value * Jq.Value.Value)>, Jq.Value.Value> =
+  match (v, keys) with
+  | (Array(items), Array(ks)) ->
+    Stdlib.List.zip(ks, items) |> Stdlib.Result.mapError(fun _ -> Jq.Value.Value.Text("length mismatch"))
+  | _ -> Result.Error(Jq.Value.Value.Text("cannot sort: " + Jq.Value.typePreview(v)))
+
+
+let sortKeyed(pairs: List<(Jq.Value.Value * Jq.Value.Value)>): List<(Jq.Value.Value * Jq.Value.Value)> =
+  Stdlib.List.sortWith(pairs, fun ((ka, _), (kb, _)) -> Jq.Value.ordering(ka, kb))
+
+
+/// Runs of equal keys, in sorted order
+let groupKeyed(pairs: List<(Jq.Value.Value * Jq.Value.Value)>): List<List<Jq.Value.Value>> =
+  let sorted = sortKeyed(pairs)
+  let (groups, current, _) =
+    Stdlib.List.fold(sorted, ([], [], Option.None), fun ((groups, current, lastKey), (k, item)) ->
+      match lastKey with
+      | Some(prev) when Jq.Value.equal(prev, k) -> (groups, [item, ...current], lastKey)
+      | Some(_) -> ([Stdlib.List.reverse(current), ...groups], [item], Option.Some(k))
+      | None -> (groups, [item], Option.Some(k)))
+  let all = if current == [] then groups else [Stdlib.List.reverse(current), ...groups]
+  Stdlib.List.reverse(all)
+
+
+let extremeBy(pairs: List<(Jq.Value.Value * Jq.Value.Value)>, wantMax: Bool): Jq.Value.Value =
+  match pairs with
+  | [] -> Jq.Value.Value.Null
+  | [first, ...rest] ->
+    let (_, best) =
+      Stdlib.List.fold(rest, first, fun ((bk, bv), (k, v)) ->
+        let c = Jq.Value.compare(k, bk)
+        if (wantMax && c >= 0) || (Stdlib.Bool.not(wantMax) && c < 0) then (k, v) else (bk, bv))
+    best
+
+
+let bsearch(items: List<Jq.Value.Value>, target: Jq.Value.Value, lo: Int64, hi: Int64): Int64 =
+  if lo > hi then -1 - lo
+  else
+    let mid = (lo + hi) / 2
+    let c = Jq.Value.compare(Stdlib.List.getAt(items, mid) |> Stdlib.Option.withDefault(Jq.Value.Value.Null), target)
+    if c == 0 then mid else if c < 0 then bsearch(items, target, mid + 1, hi) else bsearch(items, target, lo, mid - 1)
+
+
+let transpose(v: Jq.Value.Value): NativeResult =
+  match v with
+  | Array(rows) ->
+    let lists = Stdlib.List.map(rows, fun r -> match r with | Array(xs) -> xs | _ -> [])
+    let width = Stdlib.List.fold(lists, 0, fun (acc, xs) -> if Stdlib.List.length(xs) > acc then Stdlib.List.length(xs) else acc)
+    ok(Jq.Value.Value.Array(Stdlib.List.map(Stdlib.List.range(0, width - 1), fun i ->
+      Jq.Value.Value.Array(Stdlib.List.map(lists, fun xs -> Stdlib.List.getAt(xs, i) |> Stdlib.Option.withDefault(Jq.Value.Value.Null))))))
+  | _ -> cannotApply("transpose", v)
+
+
+/// An error naming <param from> renamed to name <param to>, as index and rindex report
+let renamed(from: String, to: String, r: NativeResult): NativeResult =
+  r
+  |> Stdlib.Result.mapError(fun e ->
+    match e with
+    | Text(m) when Stdlib.String.startsWith(m, from + "(") ->
+      Jq.Value.Value.Text(to + Stdlib.String.dropFirst(m, Stdlib.String.length(from)))
+    | other -> other)
+
+
+/// What gojq's tonumber accepts: jq's number syntax, with a sign, a leading or trailing point
+/// allowed (`+.5`, `9.`, `05`), and nothing around it
+let validNumberText(text: String): Bool =
+  let cs = Stdlib.String.toList(text)
+  let afterSign = match cs with | [c, ...rest] when c == '+' || c == '-' -> rest | _ -> cs
+  let digitsBefore = Stdlib.List.length(Stdlib.List.takeWhile(afterSign, fun c -> Stdlib.Char.isDigit(c)))
+  let rest1 = Stdlib.List.drop(afterSign, digitsBefore)
+  let (digitsAfter, rest2) =
+    match rest1 with
+    | ['.', ...more] ->
+      let n = Stdlib.List.length(Stdlib.List.takeWhile(more, fun c -> Stdlib.Char.isDigit(c)))
+      (n, Stdlib.List.drop(more, n))
+    | _ -> (0, rest1)
+  let rest3 =
+    match rest2 with
+    | [e, ...more] when e == 'e' || e == 'E' ->
+      let unsigned = match more with | [s, ...m] when s == '+' || s == '-' -> m | _ -> more
+      let n = Stdlib.List.length(Stdlib.List.takeWhile(unsigned, fun c -> Stdlib.Char.isDigit(c)))
+      if n == 0 then Option.None else Option.Some(Stdlib.List.drop(unsigned, n))
+    | _ -> Option.Some(rest2)
+  (digitsBefore + digitsAfter) > 0 && rest3 == Option.Some([])
+
+
+let toNumber(v: Jq.Value.Value): NativeResult =
+  match v with
+  | Number(_) -> ok(v)
+  | Text(s) ->
+    if validNumberText(s) then
+      let unsigned = if Stdlib.String.startsWith(s, "+") then Stdlib.String.dropFirst(s, 1) else s
+      ok(Jq.Value.Value.Number(Jq.Value.parseNumberText(unsigned)))
+    else
+      fail("tonumber cannot be applied to " + Jq.Value.preview(v) + ": invalid number")
+  | _ -> cannotApply("tonumber", v)
+
+
+// ---------------------------------------------------------------------------
+
+/// A value function by jq name and arity, or None when there is none by that name
+let call(name: String, input: Jq.Value.Value, args: List<Jq.Value.Value>): Stdlib.Option.Option<NativeResult> =
+  match (name, args) with
+  | ("length", []) -> Option.Some(lengthOf(input))
+  | ("utf8bytelength", []) ->
+    match input with
+    | Text(s) -> Option.Some(intResult(Stdlib.Bytes.length(Stdlib.Utf8.encode(s))))
+    | _ -> Option.Some(cannotApply("utf8bytelength", input))
+  | ("keys", []) -> Option.Some(keysOf(input))
+  | ("keys_unsorted", []) -> Option.Some(keysOf(input))
+  | ("has", [k]) ->
+    match (input, k) with
+    | (Object(d), Text(key)) -> Option.Some(bool(Stdlib.Dict.containsKey(d, key)))
+    | (Array(items), Number(n)) ->
+      Option.Some(bool(fl(n) >= 0.0 && fl(n) < Stdlib.Int64.toFloat64(Stdlib.List.length(items))))
+    | (Null, _) -> Option.Some(bool(false))
+    | _ -> Option.Some(cannotApply1("has", k, input))
+  | ("add", []) ->
+    match input with
+    | Array(items) -> Option.Some(Stdlib.List.fold(items, ok(Jq.Value.Value.Null), fun (acc, x) -> match acc with | Ok(a) -> addValues(a, x) | e -> e))
+    | Object(d) -> Option.Some(Stdlib.List.fold(Stdlib.Dict.values(d), ok(Jq.Value.Value.Null), fun (acc, x) -> match acc with | Ok(a) -> addValues(a, x) | e -> e))
+    | Null -> Option.Some(ok(Jq.Value.Value.Null))
+    | _ -> Option.Some(cannotApply("add", input))
+  | ("toboolean", []) ->
+    match input with
+    | Boolean(_) -> Option.Some(ok(input))
+    | Text("true") -> Option.Some(bool(true))
+    | Text("false") -> Option.Some(bool(false))
+    | Text(_) -> Option.Some(fail("toboolean cannot be applied to " + Jq.Value.preview(input) + ": invalid boolean"))
+    | _ -> Option.Some(cannotApply("toboolean", input))
+  | ("tonumber", []) -> Option.Some(toNumber(input))
+  | ("tostring", []) -> Option.Some(text(toText(input)))
+  | ("type", []) -> Option.Some(text(Jq.Value.typeName(input)))
+  | ("reverse", []) ->
+    match input with
+    | Array(items) -> Option.Some(ok(Jq.Value.Value.Array(Stdlib.List.reverse(items))))
+    | Text(s) -> Option.Some(text(Stdlib.String.join(Stdlib.List.map(Stdlib.List.reverse(codepoints(s)), fun c -> Jq.Value.codepointText(c)), "")))
+    | Null -> Option.Some(ok(Jq.Value.Value.Array([])))
+    | _ -> Option.Some(cannotApply("reverse", input))
+  | ("contains", [b]) -> Option.Some(contains(input, b) |> Stdlib.Result.map(fun x -> Jq.Value.Value.Boolean(x)))
+  | ("inside", [b]) -> Option.Some(contains(b, input) |> Stdlib.Result.map(fun x -> Jq.Value.Value.Boolean(x)))
+  | ("indices", [x]) -> Option.Some(indices(input, x))
+  | ("index", [x]) ->
+    Option.Some(renamed("indices", "index", indices(input, x)) |> Stdlib.Result.map(fun r ->
+      match r with
+      | Array([first, ..._]) -> first
+      | _ -> Jq.Value.Value.Null))
+  | ("rindex", [x]) ->
+    Option.Some(renamed("indices", "rindex", indices(input, x)) |> Stdlib.Result.map(fun r ->
+      match r with
+      | Array(items) -> Stdlib.List.last(items) |> Stdlib.Option.withDefault(Jq.Value.Value.Null)
+      | _ -> Jq.Value.Value.Null))
+  | ("startswith", [x]) ->
+    match (input, x) with
+    | (Text(s), Text(p)) -> Option.Some(bool(Stdlib.String.startsWith(s, p)))
+    | _ -> Option.Some(cannotApply1("startswith", x, input))
+  | ("endswith", [x]) ->
+    match (input, x) with
+    | (Text(s), Text(p)) -> Option.Some(bool(Stdlib.String.endsWith(s, p)))
+    | _ -> Option.Some(cannotApply1("endswith", x, input))
+  | ("ltrimstr", [x]) ->
+    match (input, x) with
+    | (Text(s), Text(p)) when Stdlib.String.startsWith(s, p) -> Option.Some(text(Stdlib.String.dropFirst(s, Stdlib.String.length(p))))
+    | (Text(_), Text(_)) -> Option.Some(ok(input))
+    | _ -> Option.Some(cannotApply1("ltrimstr", x, input))
+  | ("rtrimstr", [x]) ->
+    match (input, x) with
+    | (Text(s), Text(p)) when Stdlib.String.endsWith(s, p) && p != "" ->
+      Option.Some(text(Stdlib.String.first(s, Stdlib.String.length(s) - Stdlib.String.length(p))))
+    | (Text(_), Text(_)) -> Option.Some(ok(input))
+    | _ -> Option.Some(cannotApply1("rtrimstr", x, input))
+  | ("trimstr", [x]) ->
+    match (input, x) with
+    | (Text(_), Text(_)) ->
+      match call("ltrimstr", input, [x]) with
+      | Some(Ok(v)) -> call("rtrimstr", v, [x])
+      | other -> other
+    | _ -> Option.Some(cannotApply1("trimstr", x, input))
+  | ("ltrim", []) ->
+    match input with
+    | Text(s) -> Option.Some(text(Stdlib.String.fromList(Stdlib.List.dropWhile(Stdlib.String.toList(s), fun c -> isJqSpace(c)))))
+    | _ -> Option.Some(cannotApply("ltrim", input))
+  | ("rtrim", []) ->
+    match input with
+    | Text(s) ->
+      Option.Some(text(Stdlib.String.fromList(Stdlib.List.reverse(Stdlib.List.dropWhile(Stdlib.List.reverse(Stdlib.String.toList(s)), fun c -> isJqSpace(c))))))
+    | _ -> Option.Some(cannotApply("rtrim", input))
+  | ("trim", []) ->
+    match input with
+    | Text(_) ->
+      match call("ltrim", input, []) with
+      | Some(Ok(v)) -> call("rtrim", v, [])
+      | other -> other
+    | _ -> Option.Some(cannotApply("trim", input))
+  | ("explode", []) ->
+    match input with
+    | Text(s) -> Option.Some(ok(Jq.Value.Value.Array(Stdlib.List.map(codepoints(s), fun c -> Jq.Value.int(c)))))
+    | _ -> Option.Some(cannotApply("explode", input))
+  | ("implode", []) -> Option.Some(implode(input))
+  | ("split", [sep]) ->
+    match (input, sep) with
+    | (Text(s), Text(p)) -> Option.Some(splitString(s, p))
+    | _ -> Option.Some(cannotApply1("split", sep, input))
+  | ("join", [sep]) -> Option.Some(joinStrings(input, sep))
+  | ("ascii_downcase", []) ->
+    match input with
+    | Text(s) -> Option.Some(text(Stdlib.String.fromList(Stdlib.List.map(Stdlib.String.toList(s), fun c -> if Stdlib.Char.isASCIILetter(c) then Stdlib.Char.toLowercase(c) else c))))
+    | _ -> Option.Some(cannotApply("ascii_downcase", input))
+  | ("ascii_upcase", []) ->
+    match input with
+    | Text(s) -> Option.Some(text(Stdlib.String.fromList(Stdlib.List.map(Stdlib.String.toList(s), fun c -> if Stdlib.Char.isASCIILetter(c) then Stdlib.Char.toUppercase(c) else c))))
+    | _ -> Option.Some(cannotApply("ascii_upcase", input))
+  | ("tojson", []) -> Option.Some(text(Jq.Value.toJson(input)))
+  | ("fromjson", []) ->
+    match input with
+    | Text(s) ->
+      match Jq.Value.parseOne(s) with
+      | Ok(v) -> Option.Some(ok(v))
+      | Error(e) -> Option.Some(fail("fromjson cannot be applied to " + Jq.Value.preview(input) + ": " + e))
+    | _ -> Option.Some(cannotApply("fromjson", input))
+  | ("format", [Text(f)]) -> Option.Some(format(f, input))
+  | ("format", [f]) -> Option.Some(cannotApply1("format", f, input))
+  | ("flatten", []) ->
+    // no limit: a depth of -1 never reaches 0
+    match input with
+    | Array(items) -> Option.Some(ok(Jq.Value.Value.Array(flattenDepth(items, -1.0))))
+    | Object(d) -> Option.Some(ok(Jq.Value.Value.Array(flattenDepth(Stdlib.Dict.values(d), -1.0))))
+    | _ -> Option.Some(cannotApply("flatten", input))
+  | ("flatten", [Number(depth)]) ->
+    if fl(depth) < 0.0 || Stdlib.Float64.isNaN(fl(depth)) then
+      Option.Some(fail("flatten depth should not be negative: " + Jq.Value.numText(depth)))
+    else
+      match input with
+      | Array(items) -> Option.Some(ok(Jq.Value.Value.Array(flattenDepth(items, fl(depth)))))
+      | Object(d) -> Option.Some(ok(Jq.Value.Value.Array(flattenDepth(Stdlib.Dict.values(d), fl(depth)))))
+      | _ -> Option.Some(cannotApply("flatten", input))
+  | ("flatten", [other]) -> Option.Some(cannotApply("flatten", other))
+  | ("min", []) ->
+    match input with
+    | Array(items) -> Option.Some(ok(extremeBy(Stdlib.List.map(items, fun i -> (i, i)), false)))
+    | _ -> Option.Some(cannotApply("min", input))
+  | ("max", []) ->
+    match input with
+    | Array(items) -> Option.Some(ok(extremeBy(Stdlib.List.map(items, fun i -> (i, i)), true)))
+    | _ -> Option.Some(cannotApply("max", input))
+  | ("_min_by", [keys]) -> Option.Some(keyed(input, keys) |> Stdlib.Result.map(fun pairs -> extremeBy(pairs, false)))
+  | ("_max_by", [keys]) -> Option.Some(keyed(input, keys) |> Stdlib.Result.map(fun pairs -> extremeBy(pairs, true)))
+  | ("sort", []) ->
+    match input with
+    | Array(items) -> Option.Some(ok(Jq.Value.Value.Array(Jq.Value.sort(items))))
+    | _ -> Option.Some(cannotApply("sort", input))
+  | ("_sort_by", [keys]) ->
+    Option.Some(keyed(input, keys) |> Stdlib.Result.map(fun pairs ->
+      Jq.Value.Value.Array(Stdlib.List.map(sortKeyed(pairs), fun ((_, item)) -> item))))
+  | ("_group_by", [keys]) ->
+    Option.Some(keyed(input, keys) |> Stdlib.Result.map(fun pairs ->
+      Jq.Value.Value.Array(Stdlib.List.map(groupKeyed(pairs), fun g -> Jq.Value.Value.Array(g)))))
+  | ("unique", []) ->
+    match input with
+    | Array(items) -> call("_unique_by", input, [Jq.Value.Value.Array(items)])
+    | _ -> Option.Some(cannotApply("unique", input))
+  | ("_unique_by", [keys]) ->
+    Option.Some(keyed(input, keys) |> Stdlib.Result.map(fun pairs ->
+      Jq.Value.Value.Array(Stdlib.List.filterMap(groupKeyed(pairs), fun g -> Stdlib.List.head(g)))))
+  | ("setpath", [Array(path), v]) ->
+    Option.Some(appliedError("setpath(" + Jq.Value.preview(Jq.Value.Value.Array(path)) + "; " + Jq.Value.preview(v) + ")", input, setpath(input, path, v)))
+  | ("setpath", [p, v]) -> Option.Some(cannotApply2("setpath", p, v, input))
+  | ("delpaths", [paths]) -> Option.Some(appliedError("delpaths(" + Jq.Value.preview(paths) + ")", input, delpaths(input, paths)))
+  | ("transpose", []) -> Option.Some(transpose(input))
+  | ("bsearch", [target]) ->
+    match input with
+    | Array(items) -> Option.Some(intResult(bsearch(items, target, 0, Stdlib.List.length(items) - 1)))
+    | _ -> Option.Some(cannotApply1("bsearch", target, input))
+  | ("infinite", []) -> Option.Some(num(1.0 / 0.0))
+  | ("nan", []) -> Option.Some(num(0.0 / 0.0))
+  | ("isinfinite", []) ->
+    match input with
+    | Number(n) -> Option.Some(bool(Stdlib.Bool.not(Stdlib.Float64.isFinite(fl(n))) && Stdlib.Bool.not(Stdlib.Float64.isNaN(fl(n)))))
+    | _ -> Option.Some(bool(false))
+  | ("isfinite", []) ->
+    match input with
+    | Number(n) -> Option.Some(bool(Stdlib.Float64.isFinite(fl(n)) || Stdlib.Float64.isNaN(fl(n))))
+    | _ -> Option.Some(bool(false))
+  | ("isnan", []) ->
+    match input with
+    | Number(n) -> Option.Some(bool(Stdlib.Float64.isNaN(fl(n))))
+    | _ -> Option.Some(bool(false))
+  | ("isnormal", []) ->
+    match input with
+    | Number(n) -> Option.Some(bool(Stdlib.Float64.isFinite(fl(n)) && Stdlib.abs(fl(n)) >= 2.2250738585072014e-308))
+    | _ -> Option.Some(bool(false))
+  | ("frexp", []) ->
+    match input with
+    | Number(given) ->
+      let n = fl(given)
+      match Stdlib.Float64.binaryExponent(n) with
+      | Some(e) ->
+        Option.Some(ok(Jq.Value.Value.Array([ Jq.Value.float(Stdlib.Float64.scaleByPowerOfTwo(n, -1 - e)), Jq.Value.int(e + 1) ])))
+      | None -> Option.Some(ok(Jq.Value.Value.Array([ Jq.Value.float(n), Jq.Value.int(0) ])))
+    | _ -> Option.Some(cannotApply("frexp", input))
+  | ("modf", []) ->
+    match input with
+    | Number(given) ->
+      let n = fl(given)
+      let whole = truncF(n)
+      let frac = if Stdlib.Float64.isFinite(n) then n - whole else Stdlib.Math.copySign(0.0, n)
+      Option.Some(ok(Jq.Value.Value.Array([ Jq.Value.float(frac), Jq.Value.float(whole) ])))
+    | _ -> Option.Some(cannotApply("modf", input))
+  | ("abs", []) ->
+    match input with
+    | Number(n) -> Option.Some(absolute(n))
+    | _ -> Option.Some(cannotApply("abs", input))
+  | ("toarray", []) ->
+    match input with
+    | Array(_) -> Option.Some(ok(input))
+    | _ -> Option.Some(ok(Jq.Value.Value.Array([input])))
+  | ("getpath", [Array(path)]) -> Option.Some(getpath(input, path))
+  | ("getpath", [p]) -> Option.Some(cannotApply1("getpath", p, input))
+  | ("splits", _) -> Option.None
+  | ("_index", [k]) -> Option.Some(index(input, k))
+  | ("_slice", [s, e]) -> Option.Some(slice(input, s, e))
+  | ("ascii", []) ->
+    match input with
+    | Number(n) -> Option.Some(text(Jq.Value.codepointText(toInt(n))))
+    | _ -> Option.Some(cannotApply("ascii", input))
+  | (_, []) ->
+    match input with
+    | Number(x) ->
+      match math1(name, fl(x)) with
+      | Some(r) -> Option.Some(num(r))
+      | None -> Option.None
+    | _ ->
+      match math1(name, 0.0) with
+      | Some(_) -> Option.Some(cannotApply(name, input))
+      | None -> Option.None
+  | (_, [Number(x), Number(y)]) ->
+    match math2(name, fl(x), fl(y)) with
+    | Some(r) -> Option.Some(num(r))
+    | None -> Option.None
+  | (_, [a, b]) ->
+    match math2(name, 0.0, 0.0) with
+    | Some(_) -> Option.Some(cannotApply2(name, a, b, input))
+    | None -> Option.None
+  | ("fma", [Number(x), Number(y), Number(z)]) -> Option.Some(num(Stdlib.Math.fusedMultiplyAdd(fl(x), fl(y), fl(z))))
+  | _ -> Option.None
+
+
+/// What `builtins` lists besides builtin.jq's definitions
+val nativeNames: List<String> =
+  [ "empty/0", "error/0", "error/1", "not/0", "path/1", "getpath/1", "input/0", "inputs/0",
+    "debug/0", "debug/1", "stderr/0", "input_filename/0", "modulemeta/0", "builtins/0", "halt/0",
+    "halt_error/0", "halt_error/1", "now/0", "env/0", "length/0", "utf8bytelength/0",
+    "keys/0", "keys_unsorted/0", "has/1", "add/0", "toboolean/0", "tonumber/0", "tostring/0",
+    "type/0", "reverse/0", "contains/1", "inside/1", "indices/1", "index/1", "rindex/1",
+    "startswith/1", "endswith/1", "ltrimstr/1", "rtrimstr/1", "trimstr/1", "ltrim/0",
+    "rtrim/0", "trim/0", "explode/0", "implode/0", "split/1", "join/1", "ascii_downcase/0",
+    "ascii_upcase/0", "tojson/0", "fromjson/0", "format/1", "flatten/0", "flatten/1", "min/0",
+    "max/0", "sort/0", "unique/0", "setpath/2", "delpaths/1", "transpose/0", "bsearch/1",
+    "infinite/0", "nan/0", "isinfinite/0", "isfinite/0", "isnan/0", "isnormal/0", "frexp/0",
+    "modf/0", "abs/0", "toarray/0", "floor/0", "ceil/0", "round/0", "trunc/0", "rint/0",
+    "nearbyint/0", "fabs/0", "sqrt/0", "cbrt/0", "exp/0", "exp2/0", "exp10/0", "expm1/0",
+    "log/0", "log2/0", "log10/0", "log1p/0", "logb/0", "significand/0", "sin/0", "cos/0",
+    "tan/0", "asin/0", "acos/0", "atan/0", "sinh/0", "cosh/0", "tanh/0", "asinh/0", "acosh/0",
+    "atanh/0", "gamma/0", "tgamma/0", "lgamma/0", "erf/0", "erfc/0", "j0/0", "j1/0", "y0/0", "y1/0", "jn/2", "yn/2", "pow/2", "atan2/2", "fmod/2", "remainder/2", "drem/2", "hypot/2", "copysign/2",
+    "fmin/2", "fmax/2", "fdim/2", "ldexp/2", "scalb/2", "scalbln/2", "nextafter/2",
+    "nexttoward/2", "fma/3", "gmtime/0", "localtime/0", "mktime/0", "strftime/1",
+    "strflocaltime/1", "strptime/1", "todate/0", "now/0" ]

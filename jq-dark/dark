@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# The Debug Dark CLI with this port's own store, so `scripts/dev/build` never wipes it.
+#
+# The store lives on the container's own disk, not in this clone: /home/dark/app is shared from
+# the host, where SQLite's WAL locking does not hold across processes, and parallel test runs
+# corrupted the store there twice ("database disk image is malformed").
+STORE_HOME="${JQ_DARK_HOME:-/home/dark/.jq-dark-home}"
+# Dark strips colour escapes from output that goes to a pipe unless CLICOLOR_FORCE is set; jq
+# must write what the program says (-C colours, raw strings), so a jq run always forces it
+if [ "${1:-}" = "run" ]; then export CLICOLOR_FORCE=1; fi
+HOME="$STORE_HOME" exec /home/dark/app/backend/Build/out/Cli/Debug/net11.0/Cli "$@"
