@@ -3,6 +3,10 @@ cli_test.go judges them: stdout exactly; for an error case, stderr starting or e
 with the expected message, and the exit code.
 
     python3 -I run-tests.py [--filter TEXT] [--jobs N] [--show N] [--timeout S]
+                            [--tests FILE] [--jq COMMAND]
+
+--tests runs another file of cases in the same format; --jq runs another jq, such as a gojq
+binary, so both can be judged the same way.
 
 Writes results.json beside this script and prints a summary by outcome.
 """
@@ -11,6 +15,7 @@ import concurrent.futures
 import json
 import os
 import pathlib
+import shlex
 import subprocess
 import sys
 import time
@@ -35,8 +40,8 @@ def skip_reason(tc):
     return None
 
 
-def run_one(tc, timeout):
-    args = [str(DARK), "run", "Jq.Cli.main", *(tc.get("args") or [])]
+def run_one(tc, timeout, jq):
+    args = [*jq, *(tc.get("args") or [])]
     # gojq's own test run fixes the local zone at UTC-7 (cli_test.go); the port reads TZ
     env = dict(os.environ, TZ="UTC+7")
     for e in tc.get("env") or []:
@@ -49,7 +54,7 @@ def run_one(tc, timeout):
     except subprocess.TimeoutExpired:
         return {"outcome": "timeout", "seconds": timeout}
     out = p.stdout.decode("utf-8", "replace")
-    err = p.stderr.decode("utf-8", "replace").replace("jq-dark: ", "")
+    err = p.stderr.decode("utf-8", "replace").replace("jq-dark: ", "").replace("gojq: ", "")
     code = p.returncode
     secs = round(time.time() - start, 2)
     expected = tc.get("expected") or ""
@@ -80,9 +85,12 @@ def main():
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--show", type=int, default=0, help="print this many failures in full")
     ap.add_argument("--timeout", type=float, default=60)
+    ap.add_argument("--tests", default=str(TESTS), help="the file of cases to run")
+    ap.add_argument("--jq", default=f"{DARK} run Jq.Cli.main", help="the jq command to test")
     opts = ap.parse_args()
+    jq = shlex.split(opts.jq)
 
-    cases = yaml.safe_load(TESTS.read_text())
+    cases = yaml.safe_load(pathlib.Path(opts.tests).read_text())
     # Names repeat in test.yaml, so a case is known by its name and position
     for i, c in enumerate(cases):
         c["name"] = f"{c['name']} #{i}"
@@ -101,7 +109,7 @@ def main():
 
     started = time.time()
     with concurrent.futures.ThreadPoolExecutor(opts.jobs) as pool:
-        futures = {pool.submit(run_one, tc, opts.timeout): tc for tc in todo}
+        futures = {pool.submit(run_one, tc, opts.timeout, jq): tc for tc in todo}
         for f in concurrent.futures.as_completed(futures):
             results[futures[f]["name"]] = f.result()
 
