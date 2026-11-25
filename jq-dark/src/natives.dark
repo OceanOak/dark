@@ -895,12 +895,13 @@ let sweepDeleted(v: Jq.Value.Value): Jq.Value.Value =
     | _ -> v
 
 
-/// gojq's form for a path function that failed part way: the call, what it was applied to, why
-let appliedError(call: String, input: Jq.Value.Value, r: NativeResult): NativeResult =
+/// gojq's form for a path function that failed part way: the call, what it was applied to, why.
+/// <param call> is built only on failure: it renders whole values
+let appliedError(call: Unit -> String, input: Jq.Value.Value, r: NativeResult): NativeResult =
   r
   |> Stdlib.Result.mapError(fun e ->
     match e with
-    | Text(m) -> Jq.Value.Value.Text(call + " cannot be applied to " + Jq.Value.preview(input) + ": " + m)
+    | Text(m) -> Jq.Value.Value.Text(call(()) + " cannot be applied to " + Jq.Value.preview(input) + ": " + m)
     | other -> other)
 
 
@@ -1199,9 +1200,9 @@ let call(name: String, input: Jq.Value.Value, args: List<Jq.Value.Value>): Stdli
     Option.Some(keyed(input, keys) |> Stdlib.Result.map(fun pairs ->
       Jq.Value.Value.Array(Stdlib.List.filterMap(groupKeyed(pairs), fun g -> Stdlib.List.head(g)))))
   | ("setpath", [Array(path), v]) ->
-    Option.Some(appliedError("setpath(" + Jq.Value.preview(Jq.Value.Value.Array(path)) + "; " + Jq.Value.preview(v) + ")", input, setpath(input, path, v)))
+    Option.Some(appliedError(fun _ -> "setpath(" + Jq.Value.preview(Jq.Value.Value.Array(path)) + "; " + Jq.Value.preview(v) + ")", input, setpath(input, path, v)))
   | ("setpath", [p, v]) -> Option.Some(cannotApply2("setpath", p, v, input))
-  | ("delpaths", [paths]) -> Option.Some(appliedError("delpaths(" + Jq.Value.preview(paths) + ")", input, delpaths(input, paths)))
+  | ("delpaths", [paths]) -> Option.Some(appliedError(fun _ -> "delpaths(" + Jq.Value.preview(paths) + ")", input, delpaths(input, paths)))
   | ("transpose", []) -> Option.Some(transpose(input))
   | ("bsearch", [target]) ->
     match input with

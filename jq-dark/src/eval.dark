@@ -452,7 +452,7 @@ let setpathValue(v: Jq.Value.Value, p: Jq.Value.Value, x: Jq.Value.Value): Resul
   match p with
   | Array(steps) ->
     // an assignment is setpath underneath, and gojq's errors say so
-    Jq.Natives.appliedError("setpath(" + Jq.Value.preview(p) + "; " + Jq.Value.preview(x) + ")", v, Jq.Natives.setpath(v, steps, x))
+    Jq.Natives.appliedError(fun _ -> "setpath(" + Jq.Value.preview(p) + "; " + Jq.Value.preview(x) + ")", v, Jq.Natives.setpath(v, steps, x))
     |> Stdlib.Result.mapError(fun e -> nativeError(e))
   | _ -> Result.Error(Signal.Failure(("invalid path")))
 
@@ -833,7 +833,7 @@ let callNative(name: String, args: List<Jq.Parser.Ast>, env: Env, input: Out): S
         let path =
           Stdlib.List.fold(steps, input.path, fun (acc, step) -> extendPath(acc, step))
         let found =
-          Jq.Natives.appliedError("getpath(" + Jq.Value.preview(po.value) + ")", input.value, Jq.Natives.getpath(input.value, steps))
+          Jq.Natives.appliedError(fun _ -> "getpath(" + Jq.Value.preview(po.value) + ")", input.value, Jq.Natives.getpath(input.value, steps))
         match found with
         | Ok(v) -> one(Out { value = v, path = path })
         | Error(e) -> Stream.Failed(nativeError(e))
