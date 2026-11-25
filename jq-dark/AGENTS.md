@@ -13,10 +13,10 @@ Read `./dark docs for-ai </dev/null` once for Dark's syntax. This file covers th
     ./dark run Jq.Cli.main -n '1 + 1'                # no input
     python3 -I run-tests.py --filter 'strptime'      # tests whose name contains the text
     python3 -I run-tests.py --jobs 12                # the suite, about 30 s
-    python3 -I run-tests.py --all --jobs 12          # with the 13 slow tests too, a few minutes
+    python3 -I run-tests.py --all --jobs 12          # with the 11 slow tests too, about a minute
 
-The quick suite leaves out 13 slow tests (big arrays updated in place, deep recursion: the
-`SLOW` list in `run-tests.py`); run `--all` before you finish if your change could affect
+The quick suite leaves out 11 slow tests (big arrays and objects updated in place: the `SLOW`
+list in `run-tests.py`); run `--all` before you finish if your change could affect
 them. `./reload` with no names reloads every module. A module that fails to load prints why, and
 nothing else changes. `run-tests.py --show 5` prints the first 5 failures in full.
 
@@ -27,6 +27,12 @@ first to find out. A fix is done when nothing else fails and your issue's test p
     path function with binding array slicing
     strftime, strptime functions
     json input error json with multibyte character in the error line
+
+The slow tests can time out when the machine is busy; one that passes when rerun on its own
+(`--filter`) is fine, and needs no checking against the unchanged code.
+
+Don't use `git stash`: every agent's checkout is a worktree of one repository, and they all
+share its stash list. To compare with the unchanged code, copy files aside instead.
 
 ## Where things are
 
@@ -64,7 +70,8 @@ A failing case uses `error:` and `exit_code:` instead of `expected:`.
 
 ## How the port works
 
-- **Streams.** A filter returns a lazy stream: `Done`, `Failed(error)`, `Yield(value, next)`, or
+- **Streams.** A filter returns a lazy stream: `Done`, `Failed(error)`, `Yield(value, next)`,
+  `Last(value)` (a final value, which a pipe passes on without wrapping), or
   `Ask(question, answer)`. Dark has no mutable state, so `input` and `input_filename` ask the
   CLI for the next value through `Ask`.
 - **Numbers.** As in gojq: `Int` (Int64), `Big` (BigInt), `Float`, and `Raw` (an input number
