@@ -21,13 +21,10 @@ Each checkout has its own store, named in `.store` (default `/home/dark/.jq-dark
 container's own disk: `/home/dark/app` is shared from the host, and parallel runs corrupted a
 store there twice.
 
-## Status, 2026-11-24
+## Status, 2026-11-25
 
-879/884 run tests pass (99.4%); 24 YAML tests are skipped. The quick suite takes about 30 s
-and leaves out 13 slow tests; `--all` runs them too, in about 80 s on the Release CLI. Left:
-- a timeout on 100,000-deep recursion through a pipe (`def f: ., (. + 1 | f)`): every pipe level
-  wraps the stream, so a value produced n levels deep passes n wrappers, and the time is
-  quadratic in the depth
+880/884 run tests pass (99.5%); 24 YAML tests are skipped. The quick suite takes about 30 s
+and leaves out 11 slow tests; `--all` runs them too, in about 50 s on the Release CLI. Left:
 - `path($x.[0])` on a slice: gojq keeps a slice on the path while it shares the input's memory,
   and Dark values have no identity
 - `strptime`'s `%c`: `DateTime.parseWith` reads numeric directives only

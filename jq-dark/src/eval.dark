@@ -22,6 +22,9 @@ type Stream =
   | Done
   | Failed(Signal)
   | Yield(Out, Unit -> Stream)
+  /// The stream's last output. The same as a Yield followed by Done, but a combinator can hand
+  /// it on as it is: otherwise every pipe a value passes through adds a step to reading it
+  | Last(Out)
   /// The stream waits for whoever reads it (Jq.Cli) to answer a question about the inputs.
   /// Dark has no mutable state, so what `input` consumes is kept by the reader, and every
   /// combinator passes this through
@@ -73,7 +76,7 @@ val libraryPathsVar: String = "*libraryPaths"
 
 let plain(v: Jq.Value.Value): Out = Out { value = v, path = Option.None }
 
-let one(o: Out): Stream = Stream.Yield(o, fun _ -> Stream.Done)
+let one(o: Out): Stream = Stream.Last(o)
 
 let oneValue(v: Jq.Value.Value): Stream = one(plain(v))
 
@@ -92,6 +95,7 @@ let append(s: Stream, next: Unit -> Stream): Stream =
   | Done -> next(())
   | Failed(_) -> s
   | Yield(o, rest) -> Stream.Yield(o, fun _ -> append(rest(()), next))
+  | Last(o) -> Stream.Yield(o, next)
   | Ask(q, k) -> Stream.Ask(q, fun v -> append(k(v), next))
 
 
@@ -100,6 +104,7 @@ let flatMap(s: Stream, f: Out -> Stream): Stream =
   | Done -> Stream.Done
   | Failed(_) -> s
   | Yield(o, rest) -> append(f(o), fun _ -> flatMap(rest(()), f))
+  | Last(o) -> f(o)
   | Ask(q, k) -> Stream.Ask(q, fun v -> flatMap(k(v), f))
 
 
@@ -109,6 +114,7 @@ let collectThen(s: Stream, acc: List<Out>, k: Result<List<Out>, Signal> -> Strea
   | Done -> k(Result.Ok(Stdlib.List.reverse(acc)))
   | Failed(signal) -> k(Result.Error(signal))
   | Yield(o, rest) -> collectThen(rest(()), [o, ...acc], k)
+  | Last(o) -> k(Result.Ok(Stdlib.List.reverse([o, ...acc])))
   | Ask(q, f) -> Stream.Ask(q, fun v -> collectThen(f(v), acc, k))
 
 
@@ -118,6 +124,7 @@ let lastThen(s: Stream, last: Stdlib.Option.Option<Out>, k: Result<Stdlib.Option
   | Done -> k(Result.Ok(last))
   | Failed(signal) -> k(Result.Error(signal))
   | Yield(o, rest) -> lastThen(rest(()), Option.Some(o), k)
+  | Last(o) -> k(Result.Ok(Option.Some(o)))
   | Ask(q, f) -> Stream.Ask(q, fun v -> lastThen(f(v), last, k))
 
 
@@ -129,6 +136,7 @@ val inputHere: Signal = Signal.Failure("input is not supported inside this expre
 let fromList(outs: List<Out>): Stream =
   match outs with
   | [] -> Stream.Done
+  | [o] -> Stream.Last(o)
   | [o, ...rest] -> Stream.Yield(o, fun _ -> fromList(rest))
 
 
@@ -138,6 +146,7 @@ let collect(s: Stream, acc: List<Out>): Result<List<Out>, Signal> =
   | Done -> Result.Ok(Stdlib.List.reverse(acc))
   | Failed(signal) -> Result.Error(signal)
   | Yield(o, rest) -> collect(rest(()), [o, ...acc])
+  | Last(o) -> Result.Ok(Stdlib.List.reverse([o, ...acc]))
   | Ask(_, _) -> Result.Error(inputHere)
 
 
@@ -151,6 +160,7 @@ let lastOf(s: Stream, last: Stdlib.Option.Option<Out>): Result<Stdlib.Option.Opt
   | Done -> Result.Ok(last)
   | Failed(signal) -> Result.Error(signal)
   | Yield(o, rest) -> lastOf(rest(()), Option.Some(o))
+  | Last(o) -> Result.Ok(Option.Some(o))
   | Ask(_, _) -> Result.Error(inputHere)
 
 
@@ -160,6 +170,7 @@ let firstOf(s: Stream): Result<Stdlib.Option.Option<Out>, Signal> =
   | Done -> Result.Ok(Option.None)
   | Failed(signal) -> Result.Error(signal)
   | Yield(o, _) -> Result.Ok(Option.Some(o))
+  | Last(o) -> Result.Ok(Option.Some(o))
   | Ask(_, _) -> Result.Error(inputHere)
 
 
@@ -331,6 +342,7 @@ let iterate(o: Out, tracked: Bool): Stream =
 let catchErrors(s: Stream, handler: Stdlib.Option.Option<Jq.Parser.Ast>, env: Env): Stream =
   match s with
   | Done -> s
+  | Last(_) -> s
   | Yield(o, rest) -> Stream.Yield(o, fun _ -> catchErrors(rest(()), handler, env))
   | Ask(q, k) -> Stream.Ask(q, fun v -> catchErrors(k(v), handler, env))
   | Failed(Raised(v)) ->
@@ -347,6 +359,7 @@ let catchErrors(s: Stream, handler: Stdlib.Option.Option<Jq.Parser.Ast>, env: En
 let catchBreak(s: Stream, id: Int64): Stream =
   match s with
   | Yield(o, rest) -> Stream.Yield(o, fun _ -> catchBreak(rest(()), id))
+  | Last(_) -> s
   | Ask(q, k) -> Stream.Ask(q, fun v -> catchBreak(k(v), id))
   | Failed(BreakTo(target)) when target == id -> Stream.Done
   | _ -> s
@@ -360,6 +373,8 @@ let alternative(s: Stream, found: Bool, otherwise: Unit -> Stream): Stream =
       Stream.Yield(o, fun _ -> alternative(rest(()), true, otherwise))
     else
       alternative(rest(()), found, otherwise)
+  | Last(o) ->
+    if Jq.Value.truthy(o.value) then s else alternative(Stream.Done, found, otherwise)
   | Ask(q, k) -> Stream.Ask(q, fun v -> alternative(k(v), found, otherwise))
   | Failed(BreakTo(_)) -> s
   | _ -> if found then Stream.Done else otherwise(())
@@ -521,6 +536,7 @@ let reduce(
   | Done -> oneValue(acc)
   | Failed(_) -> source
   | Ask(q, k) -> Stream.Ask(q, fun v -> reduce(k(v), patterns, step, env, acc))
+  | Last(item) -> reduce(Stream.Yield(item, fun _ -> Stream.Done), patterns, step, env, acc)
   | Yield(item, rest) ->
     reduceItem(patterns, patterns, item.value, step, env, acc, fun r ->
       match r with
@@ -584,6 +600,7 @@ let foreach(
   | Done -> Stream.Done
   | Failed(_) -> source
   | Ask(q, k) -> Stream.Ask(q, fun v -> foreach(k(v), patterns, step, extract, env, acc))
+  | Last(item) -> foreach(Stream.Yield(item, fun _ -> Stream.Done), patterns, step, extract, env, acc)
   | Yield(item, rest) ->
     match patterns with
     | [pattern] ->
@@ -658,6 +675,7 @@ let foreachStates(
   | Done -> next(last)
   | Failed(_) -> states
   | Yield(o, rest) -> append(emit(o.value), fun _ -> foreachStates(rest(()), o.value, emit, next))
+  | Last(o) -> append(emit(o.value), fun _ -> next(o.value))
   | Ask(q, k) -> Stream.Ask(q, fun v -> foreachStates(k(v), last, emit, next))
 
 
@@ -738,6 +756,7 @@ let bindAlternatives(
 let orNext(s: Stream, next: Unit -> Stream): Stream =
   match s with
   | Yield(o, rest) -> Stream.Yield(o, fun _ -> orNext(rest(()), next))
+  | Last(_) -> s
   | Ask(q, k) -> Stream.Ask(q, fun v -> orNext(k(v), next))
   | Failed(Raised(_)) -> next(())
   | Failed(Failure(_)) -> next(())

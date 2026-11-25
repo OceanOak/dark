@@ -364,6 +364,7 @@ type RunState =
 let printStream(o: Options, s: Jq.Eval.Stream, state: RunState): RunState =
   match s with
   | Done -> state
+  | Last(out) -> printStream(o, Jq.Eval.Stream.Yield(out, fun _ -> Jq.Eval.Stream.Done), state)
   | Yield(out, rest) ->
     let text = render(o, out.value)
     let nul = Jq.Value.codepointText(0)

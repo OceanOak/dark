@@ -34,31 +34,25 @@ EXIT_DEFAULT_ERR = 5
 SKIP_FLAGS = ("--yaml-input", "--yaml-output", "--seq", "--stream-errors")
 
 
-# Tests that take 15 s or more on the Debug build (big arrays and objects updated in place, deep
-# recursion); `--all` runs them too. Known by name, since adding a test renumbers the rest, and
-# where several tests share a name, by a piece of their arguments as well
+# Tests that take 15 s or more on the Debug build (big arrays and objects updated in place);
+# `--all` runs them too. Known by name, since adding a test renumbers the rest
 SLOW = {
-    "function declaration and recursive call": "100000",
-    "del function against large array with slicing": None,
-    "del function against large array with select": None,
-    "assignment operator against large array": None,
-    "assignment operator against large array with slicing": None,
-    "assignment operator against large array with select": None,
-    "assignment operator against large array with range": None,
-    "assignment operator against large object": None,
-    "assignment operator constructing large array": None,
-    "update-assignment operator against large array": None,
-    "update-assignment operator against large array with select": None,
-    "update-assignment operator against large object": None,
+    "del function against large array with slicing",
+    "del function against large array with select",
+    "assignment operator against large array",
+    "assignment operator against large array with slicing",
+    "assignment operator against large array with select",
+    "assignment operator against large array with range",
+    "assignment operator against large object",
+    "assignment operator constructing large array",
+    "update-assignment operator against large array",
+    "update-assignment operator against large array with select",
+    "update-assignment operator against large object",
 }
 
 
 def is_slow(tc):
-    name = tc["name"].rsplit(" #", 1)[0]
-    if name not in SLOW:
-        return False
-    marker = SLOW[name]
-    return marker is None or marker in json.dumps(tc.get("args"))
+    return tc["name"].rsplit(" #", 1)[0] in SLOW
 
 
 def skip_reason(tc, run_all=False):
