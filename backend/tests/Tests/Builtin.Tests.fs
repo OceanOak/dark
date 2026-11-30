@@ -711,7 +711,8 @@ let private raisesWithoutRaise : Map<string, string> =
       "listContains"
       "listFindFirst"
       "dictFilter"
-      "stringJoin" ]
+      "stringJoin"
+      "stringFromList" ]
     "the guest's errors come back in the Result",
     [ "cliParseAndExecuteScript"; "cliViewTrace"; "cliEvaluateExpression" ]
     "the error comes back in the Result", [ "jsonParse"; "jsonCheckedSerialize" ]

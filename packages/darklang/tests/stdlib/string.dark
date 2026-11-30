@@ -67,6 +67,14 @@ test fromList =
       |> Stdlib.Test.equal("👩‍👩‍👧‍👦🏳️‍⚧️‍️👱🏾Z̤͔ͧ̑̓") ])
 
 
+// the result is NFC, as every String is: e then a combining acute is one é
+test fromListIsNormalized =
+  Stdlib.String.fromList(
+    [ 'e', Stdlib.Char.fromCodepoint(769u32) |> Builtin.unwrap ])
+  |> Stdlib.String.toCodepoints
+  |> Stdlib.Test.equal([ 233u32 ])
+
+
 test fromListRejectsStrings =
   Stdlib.String.fromList([ "a" ])
   => raises "Darklang.Stdlib.String.fromList's 1st parameter `lst` expects List<Char>, but got List<String> ([\"a\"])"

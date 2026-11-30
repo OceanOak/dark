@@ -101,6 +101,38 @@ let fns () : List<BuiltInFn> =
       deprecated = NotDeprecated }
 
 
+    { name = fn "stringFromList" 0
+      typeParams = []
+      parameters = [ Param.make "lst" (TList TChar) "" ]
+      returnType = TString
+      description = "Returns the Characters of <param lst>, in order, as one String"
+      fn =
+        (function
+        | _, _, _, [| DList(_, Items(l)) as list |] ->
+          l
+          |> List.map (fun c ->
+            match c with
+            | DChar ch -> ch
+            | _ ->
+              RuntimeError.Applications.FnParameterNotExpectedType(
+                FQFnName.fqBuiltin "stringFromList" 0,
+                0,
+                "lst",
+                None,
+                VT.list VT.char,
+                Dval.toValueType list,
+                list
+              )
+              |> RuntimeError.Apply
+              |> raiseRTE)
+          |> String.joinNormalized ""
+          |> DString
+        | _ -> incorrectArgs ())
+      previewable = Pure
+      callEffects = Set.empty
+      deprecated = NotDeprecated }
+
+
     { name = fn "stringReplaceAll" 0
       typeParams = []
       parameters =
