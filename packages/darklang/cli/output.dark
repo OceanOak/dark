@@ -109,4 +109,9 @@ type Echo =
 /// Run <param f> and keep what it and the processes it starts print, returned beside its value.
 /// <param echo> says whether the text is printed as it comes too.
 let capture(echo: Echo, f: Unit -> 'a): ('a * String) =
-  Builtin.stdoutCapture(echo == Echo.Shown, f)
+  let stdlibEcho =
+    match echo with
+    | Shown -> Stdlib.Cli.Output.Echo.Shown
+    | Hidden -> Stdlib.Cli.Output.Echo.Hidden
+  let captured = Stdlib.Cli.Output.captureWith(stdlibEcho, f)
+  (captured.value, captured.all)

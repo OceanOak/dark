@@ -66,10 +66,11 @@ let fns () : List<BuiltInFn> =
             (TFn(NEList.singleton TUnit, TVariable "a"))
             ""
             [ "unit" ] ]
-      returnType = TTuple(TVariable "a", TString, [])
+      returnType = TTuple(TVariable "a", TString, [ TString; TString ])
       description =
         "Runs <param f> and keeps what it and the processes it started wrote to either stream, "
-        + "in the order it was written. Returns what <param f> returned and that text. With "
+        + "in the order it was written. Returns what <param f> returned, that text, then what "
+        + "went to standard output alone, then what went to standard error alone. With "
         + "<param shown>, the text is printed as well; without, it is only kept. Used to run a "
         + "command and show its output in-frame."
       fn =
@@ -86,10 +87,16 @@ let fns () : List<BuiltInFn> =
                 vm.activeAccess
                 f
                 DUnit
-            let (printed, _, _) = capture.Close()
+            let (all, out, err) = capture.Close()
             match result with
             | Ok value ->
-              return DTuple(value, DString(String.normalizeOutside printed), [])
+              return
+                DTuple(
+                  value,
+                  DString(String.normalizeOutside all),
+                  [ DString(String.normalizeOutside out)
+                    DString(String.normalizeOutside err) ]
+                )
             | Error(error, stack) ->
               vm.nestedCallStack <- stack
               return raiseRTE error
