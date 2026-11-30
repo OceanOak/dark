@@ -1,0 +1,29 @@
+module Darklang.Stdlib.Cli.Output
+
+/// What <fn capture> collected while a function ran.
+type Captured<'a> =
+  { /// What the function returned.
+    value: 'a
+
+    /// Everything written to stdout and stderr, in the order it was written.
+    all: String
+
+    /// What was written to stdout alone.
+    stdout: String
+
+    /// What was written to stderr alone.
+    stderr: String }
+
+
+/// Run <param f> and collect what it writes to stdout and stderr, so that none of it is printed.
+///
+/// Captures don't nest. Inside another capture, <param f> still runs, but its output goes to the
+/// outer capture, and the three texts here are empty.
+let capture(f: Unit -> 'a): Captured<'a> =
+  let owned = Builtin.stdoutCaptureStart()
+  let value = f()
+  if owned then
+    let (all, out, err) = Builtin.stdoutCaptureStop()
+    Captured { value = value, all = all, stdout = out, stderr = err }
+  else
+    Captured { value = value, all = "", stdout = "", stderr = "" }

@@ -103,14 +103,18 @@ let fns () : List<BuiltInFn> =
     { name = fn "stdoutCaptureStop" 0
       typeParams = []
       parameters = [ Param.make "unit" TUnit "A unit" ]
-      returnType = TString
+      returnType = TTuple(TString, TString, [ TString ])
       description =
-        "Stop capturing and return everything written to either stream since <fn stdoutCaptureStart>, in the order it was written."
+        "Stop capturing and return what was written since <fn stdoutCaptureStart>: everything written to either stream in the order it was written, then what went to standard output alone, then what went to standard error alone."
       fn =
         (function
         | _, _, _, [| DUnit |] ->
-          let captured = NonBlockingConsole.stopCapture ()
-          (DString(String.normalizeOutside captured))
+          let (all, out, err) = NonBlockingConsole.stopCaptureEach ()
+          DTuple(
+            DString(String.normalizeOutside all),
+            DString(String.normalizeOutside out),
+            [ DString(String.normalizeOutside err) ]
+          )
         | _ -> incorrectArgs ())
       previewable = Impure
       callEffects = set [ Effect.Stdout ]
