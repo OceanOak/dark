@@ -1,0 +1,33 @@
+module Darklang.Stdlib.Cli.Output
+
+/// What <fn capture> collected while a function ran.
+type Captured<'a> =
+  { /// What the function returned.
+    value: 'a
+
+    /// Everything written to stdout and stderr, in the order it was written.
+    all: String
+
+    /// What was written to stdout alone.
+    stdout: String
+
+    /// What was written to stderr alone.
+    stderr: String }
+
+
+/// Whether captured text is printed as it comes too.
+type Echo =
+  | Shown
+  | Hidden
+
+
+/// Run <param f> and keep what it and the processes it starts write to stdout and stderr.
+/// <param echo> says whether the text is printed as it comes too.
+let captureWith(echo: Echo, f: Unit -> 'a): Captured<'a> =
+  let (value, all, out, err) = Builtin.stdoutCapture(echo == Echo.Shown, f)
+  Captured { value = value, all = all, stdout = out, stderr = err }
+
+
+/// Run <param f> and collect what it writes to stdout and stderr, so that none of it is printed.
+let capture(f: Unit -> 'a): Captured<'a> =
+  captureWith(Echo.Hidden, f)

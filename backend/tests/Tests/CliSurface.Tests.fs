@@ -148,6 +148,26 @@ let private shellRunsPrintToTheirStreams =
           System.IO.File.Delete path
       })
 
+/// A Dark program can capture what a function writes, and gets stdout and stderr apart as well as
+/// together.
+let private aProgramCapturesEachStream =
+  Tests.CliInstance.instanceTest
+    "a program captures stdout and stderr apart, and together in order"
+    (fun i ->
+      task {
+        let program =
+          "let c = Stdlib.Cli.Output.capture(fun () -> "
+          + "let _ = Stdlib.print(\"a\") in let _ = Stdlib.printError(\"b\") in Stdlib.print(\"c\")) in "
+          + "[ c.all, c.stdout, c.stderr ]"
+        let! (out, code) = Tests.CliInstance.runWithExit i [ "eval"; program ]
+        Expect.equal code 0L $"the eval succeeds: {out}"
+        let flat = System.Text.RegularExpressions.Regex.Replace(out, "\\s+", "")
+        Expect.equal
+          flat
+          "[\"abc\",\"ac\",\"b\"]"
+          "everything in order, then stdout alone, then stderr alone, and nothing printed"
+      })
+
 let private stdinThatIsNotUtf8IsRefused =
   Tests.CliInstance.instanceTest
     "stdin that is not UTF-8 is refused, not replaced"
@@ -744,6 +764,7 @@ let tests : List<Test> =
     timeoutBoundsSynchronousWork
     stderrIsCapturedInOrder
     shellRunsPrintToTheirStreams
+    aProgramCapturesEachStream
     stdinThatIsNotUtf8IsRefused
     linesThenTheRest
     longLineThenBadBytes
