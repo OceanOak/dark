@@ -143,8 +143,8 @@ let expr(ctx: Context, depth: Int64, e: LanguageTools.ProgramTypes.Expr): List<L
   | EVariable(_, name) -> here("Variable", name)
   | EArg(_, index) -> here("Arg", $"#{Stdlib.display(index)}")
   | ESelf(_) -> here("Self", "")
-  | EFnName(_, name, _, _) -> here("FnName", NameResolution.fnName(ctx, name))
-  | EValue(_, name) -> here("Value", NameResolution.valueName(ctx, name))
+  | EFnName(id, name, _, _) -> here("FnName", NameResolution.fnNameAt(ctx, id, name))
+  | EValue(id, name) -> here("Value", NameResolution.valueNameAt(ctx, id, name))
   | EString(_, segments) ->
     let segLines =
       segments
@@ -261,8 +261,8 @@ let pipeExpr(ctx: Context, depth: Int64, p: LanguageTools.ProgramTypes.PipeExpr)
   | EPipeInfix(_, op, e, _) ->
     let opStr = infix(op)
     Stdlib.List.prepend(expr(ctx, depth + 1, e), line(depth, "PipeInfix", opStr))
-  | EPipeFnCall(_, name, typeArgs, args, _) ->
-    let n = NameResolution.fnName(ctx, name)
+  | EPipeFnCall(id, name, typeArgs, args, _) ->
+    let n = NameResolution.fnNameAt(ctx, id, name)
     let argLines = Stdlib.List.map(args, fun a -> expr(ctx, depth + 1, a)) |> Stdlib.List.flatten
     Stdlib.List.prepend(argLines, line(depth, "PipeFnCall", n + typeArgsSuffix(ctx, typeArgs)))
   | EPipeEnum(_, typeName, caseName, fields) ->

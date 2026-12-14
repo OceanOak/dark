@@ -45,18 +45,65 @@ let addAuthored(
   branchId: Uuid,
   ops: List<LanguageTools.ProgramTypes.PackageOp>)
   : Result<Authored, String> =
+  addAuthoredIfCurrent(branchId, ops, None) |> Stdlib.Result.map(Stdlib.Tuple2.first)
+
+
+/// Snapshot taken before waiting for user input. Doc edits need their own
+/// comparison because they leave the binding and its stamp unchanged.
+type EditTarget =
+  { binding: Conflicts.Binding
+    docs: List<(LanguageTools.ProgramTypes.DocPart * String)> }
+
+
+let editTarget(branchId: Uuid, binding: Conflicts.Binding): EditTarget =
+  let (location, _) = sourceOfBinding(binding)
+  EditTarget { binding = binding, docs = Docs.at(branchId, location) }
+
+
+/// An edit carries the binding read before waiting on stdin or an editor.
+/// Check it in the write transaction. Lineage is the branch's merge base,
+/// which can differ from the version this edit started from.
+let addAuthoredIfCurrent(
+  branchId: Uuid,
+  ops: List<LanguageTools.ProgramTypes.PackageOp>,
+  expected: Option<EditTarget>)
+  : Result<(Authored * List<LanguageTools.ProgramTypes.DocPart>), String> =
   let duplicates = LanguageTools.PackageManager.duplicateDeclarations(ops)
   if Stdlib.Bool.not(Stdlib.List.isEmpty(duplicates)) then
     Error("Declared more than once: " + Stdlib.String.join(duplicates, ", "))
   else
     let (resolvedOps, unresolvedCalls) = LanguageTools.PackageManager.resolveTraitCalls(ops)
     let stabilizedOps = resolvedOps |> LanguageTools.PackageManager.stabilizeHashes
-    let added = add(branchId, stabilizedOps)
+    // For an edit the doc ops must land under the same guard as SetName.
+    // The final hash tells us whether the new body already exists.
+    let (added, docParts) =
+      match expected with
+      | None -> (add(branchId, stabilizedOps), [])
+      | Some(edit) ->
+        let (location, original) = sourceOfBinding(edit.binding)
+        let docs = Docs.updatesForEdit(branchId, stabilizedOps)
+        let result =
+          Builtin.scmAddEditOps(
+            branchId,
+            location,
+            original,
+            edit.binding.originTs,
+            edit.docs,
+            Lineage.recordPrevious(branchId, Stdlib.List.concat(stabilizedOps, docs)))
+
+        (result, Docs.changedParts(docs))
 
     // A value is evaluated after its ops are stored, so a value that fails has already landed. Take
     // its binding back out, or "Could not save" is untrue: the value sits in the draft, and every
     // later commit either refuses on it or commits a value nobody can read.
-    match unevaluatedValuesBoundBy(branchId, stabilizedOps) with
+    // A rejected edit must never clean up a different writer's value.
+    // Its own failed evaluation is rolled back by the guarded insert.
+    let failedValues =
+      match expected, added with
+      | Some(_), Error(_) -> []
+      | _ -> unevaluatedValuesBoundBy(branchId, stabilizedOps)
+
+    match failedValues with
     | [] ->
       match added with
       | Ok(_) ->
@@ -68,7 +115,7 @@ let addAuthored(
           else
             unresolvedCalls
 
-        Ok(Authored { report = report, unresolvedTraitCalls = calls })
+        Ok((Authored { report = report, unresolvedTraitCalls = calls }, docParts))
       | Error(message) -> Error(message)
     | failed -> Error(takeBackFailedValues(branchId, stabilizedOps, added, failed))
 

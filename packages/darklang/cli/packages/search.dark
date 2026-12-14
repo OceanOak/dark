@@ -885,7 +885,18 @@ let nearestFullNames(
 
 
 // <type NothingFound> as hint lines.
-let nothingFoundLines(found: NothingFound): List<String> =
+let nothingFoundLines(branchId: Uuid, found: NothingFound): List<String> =
+  // Partial and fallback matches carry the full stored path. Only abbreviate stdlib functions.
+  let label(name: String) =
+    let loc = LanguageTools.ProgramTypes.parsePackageLocation(name)
+    if
+      Stdlib.String.startsWith(name, "Darklang.Stdlib.")
+      && Stdlib.Option.isSome(LanguageTools.PackageManager.Function.find(branchId, loc))
+    then
+      FunctionLabel.forLocation(branchId, loc)
+    else
+      name
+
   let alone =
     match found.wordCounts with
     | [] -> []
@@ -903,6 +914,9 @@ let nothingFoundLines(found: NothingFound): List<String> =
     |> Stdlib.List.map(fun((w, near)) ->
       let shown =
         near
+        |> Stdlib.List.map(fun n -> FunctionLabel.suggestions(branchId, n))
+        |> Stdlib.List.flatten
+        |> Stdlib.List.unique
         |> Stdlib.List.map(fun n -> $"`{n}`")
         |> Stdlib.String.join(", ")
 
@@ -916,7 +930,7 @@ let nothingFoundLines(found: NothingFound): List<String> =
       let rows =
         matches
         |> Stdlib.List.map(fun((name, words)) ->
-          $"    {name}  (matches {Stdlib.String.join(words, ", ")})")
+          $"    {label(name)}  (matches {Stdlib.String.join(words, ", ")})")
 
       Stdlib.List.prepend(rows, "  Closest, matching some of the words:")
 
@@ -924,7 +938,7 @@ let nothingFoundLines(found: NothingFound): List<String> =
   | Some(matches) ->
     let names =
       matches.names
-      |> Stdlib.List.map(fun name -> $"`{name}`")
+      |> Stdlib.List.map(fun name -> $"`{label(name)}`")
       |> Stdlib.String.join(", ")
 
     [ $"  Without `{matches.dropped}`: {names}" ]
@@ -963,9 +977,7 @@ let overflowNote(total: Int64, shown: Int64): Unit =
 
 
 let fullPathOf(item: LanguageTools.ProgramTypes.LocatedItem<'a>): String =
-  [ [ item.location.owner ], item.location.modules, [ item.location.name ] ]
-  |> Stdlib.List.flatten
-  |> Stdlib.String.join(".")
+  ItemPath.storedName(item.location)
 
 
 // Pretty-printer context for rendering an item's signature. Type references are
@@ -1487,11 +1499,20 @@ let executeQuery(state: AppState, args: List<String>): AppState =
 
         // What is searched for, and where. Also what results are ranked by, so a
         // scoped search ranks by the item part of the query, not the module part.
-        let (currentModule, searchText) =
-          if parsed.shallow then
-            shallowScope(state.currentBranchId, state.packageData.currentLocation, queryText)
+        // Quoting a dotted leaf selects one stored location. The store's
+        // text search itself sees the same dots for both spellings.
+        let quoted =
+          if Stdlib.String.contains(queryText, ".`") then
+            ItemPath.literalLocation(queryText)
           else
-            (Traversal.getCurrentModulePath(state.packageData.currentLocation), queryText)
+            None
+
+        let (currentModule, searchText) =
+          match quoted with
+          | Some(loc) -> ([ loc.owner, ...loc.modules ], loc.name)
+          | None when parsed.shallow ->
+            shallowScope(state.currentBranchId, state.packageData.currentLocation, queryText)
+          | None -> (Traversal.getCurrentModulePath(state.packageData.currentLocation), queryText)
 
         let query =
           LanguageTools.ProgramTypes.Search.SearchQuery
@@ -1542,6 +1563,19 @@ let executeQuery(state: AppState, args: List<String>): AppState =
 
         let visibleResults = fun raw ->
           let results = Query.filterHidden(raw, depSets, parsed.deprecated, parsed.internal)
+          let results =
+            match quoted with
+            | None -> results
+            | Some(loc) ->
+              { results with
+                  submodules = []
+                  fns = Stdlib.List.filter(results.fns, fun item -> item.location == loc)
+                  values = Stdlib.List.filter(results.values, fun item -> item.location == loc)
+                  types = Stdlib.List.filter(results.types, fun item -> item.location == loc)
+                  tests = Stdlib.List.filter(results.tests, fun item -> item.location == loc)
+                  traits = Stdlib.List.filter(results.traits, fun item -> item.location == loc)
+                  impls = Stdlib.List.filter(results.impls, fun item -> item.location == loc) }
+
           let results =
             { results with
                 fns =
@@ -1738,7 +1772,7 @@ let executeQuery(state: AppState, args: List<String>): AppState =
           | Some(note) -> Stdlib.printErrorLine(Stdlib.Cli.UI.Colors.hint(note))
           | None -> ()
 
-          nothingFoundLines(found)
+          nothingFoundLines(state.currentBranchId, found)
           |> Stdlib.List.iter(fun line -> Stdlib.printErrorLine(Stdlib.Cli.UI.Colors.hint(line)))
 
           Stdlib.printErrorLine("")
@@ -1768,6 +1802,22 @@ let executeQuery(state: AppState, args: List<String>): AppState =
           | None -> ()
 
           if parsed.mode == DisplayMode.Detailed then Stdlib.printLine("")
+          let shownFns =
+            Stdlib.List.concat(
+              Stdlib.List.take(results.fns, resultCap),
+              Stdlib.List.take(typed, resultCap))
+
+          let bindings =
+            FunctionLabel.bindingsFor(
+              state.currentBranchId,
+              shownFns |> Stdlib.List.map(fun item -> item.location))
+
+          let fnName(
+            item:
+              LanguageTools.ProgramTypes.LocatedItem<
+                LanguageTools.ProgramTypes.PackageFn.PackageFn>) =
+            FunctionLabel.display(bindings, item.location)
+
           match typeQuery(searchText) with
           | Some((source, target)) when Stdlib.Bool.not(Stdlib.List.isEmpty(typed)) ->
             if parsed.mode == DisplayMode.Detailed then
@@ -1779,7 +1829,7 @@ let executeQuery(state: AppState, args: List<String>): AppState =
             |> Stdlib.List.iter(fun item ->
               let ctx = contextFor(state.currentBranchId, item)
               let sigBody = Signatures.formatFn(ctx, item.entity)
-              let line = $"{fullPathOf(item)} {Stdlib.Cli.UI.Colors.dimText(sigBody)}"
+              let line = $"{fnName(item)} {Stdlib.Cli.UI.Colors.dimText(sigBody)}"
               Stdlib.printLine(withOptionalDoc(parsed.withDocs, line, item.entity.description)))
 
             if parsed.mode == DisplayMode.Detailed then
@@ -1821,9 +1871,7 @@ let executeQuery(state: AppState, args: List<String>): AppState =
                   Stdlib.Cli.UI.Colors.dimText(
                     Permissions.Command.requirementBadge(item.entity.hash))
 
-                let line =
-                  $"{fullPathOf(item)} {Stdlib.Cli.UI.Colors.dimText(sigBody)}{mark} {badge}"
-
+                let line = $"{fnName(item)} {Stdlib.Cli.UI.Colors.dimText(sigBody)}{mark} {badge}"
                 withOptionalDoc(parsed.withDocs, line, item.entity.description))
             | "value" ->
               renderSection(parsed.mode, "value", resultCap, results.values, fun item ->
@@ -1962,6 +2010,9 @@ let help(state: AppState): String =
     ""
     "Without query: Launch interactive search mode"
     "With query: Execute search and display results"
+    ""
+    "Use the function labels with view, for example `view List.map`. A conflict"
+    "shows both names qualified. JSON keeps full names. Use `view --raw` for source."
     ""
     "Options:"
     "  --batch                Treat each quoted query as an independent search"

@@ -170,6 +170,7 @@ type Context =
 
     /// How each plain string and char literal was written, quotes included, by node id; also
     /// `(+)` and a lambda's parameters with a blank `___` one (see `lambdaParamsAt`).
+    /// Views also store a reference label under `ref <id>`.
     spellings: Dict<String, String>
 
     /// The text between the interpolations of each `$"..."`, as written, by node id.
@@ -1014,6 +1015,24 @@ module NameResolution =
     | Error(_) -> NameResolutionError.source(nr.originalName)
 
 
+  /// Only a view populates display names. Raw exports and the formatter use source names.
+  let spellingAt(ctx: Context, id: Int64): Option<String> =
+    if Stdlib.Dict.isEmpty(ctx.spellings) then
+      None
+    else
+      Stdlib.Dict.get(ctx.spellings, $"ref {Stdlib.display(id)}")
+
+
+  let fnNameAt(
+    ctx: Context,
+    id: Int64,
+    nr: LanguageTools.ProgramTypes.NameResolution<LanguageTools.ProgramTypes.FQFnName.FQFnName>)
+    : String =
+    match spellingAt(ctx, id) with
+    | Some(name) -> name
+    | None -> fnName(ctx, nr)
+
+
   let valueName(
     ctx: Context,
     nr:
@@ -1031,6 +1050,17 @@ module NameResolution =
           r.location,
           nr.originalName)
     | Error(_) -> NameResolutionError.source(nr.originalName)
+
+
+  let valueNameAt(
+    ctx: Context,
+    id: Int64,
+    nr:
+      LanguageTools.ProgramTypes.NameResolution<LanguageTools.ProgramTypes.FQValueName.FQValueName>)
+    : String =
+    match spellingAt(ctx, id) with
+    | Some(name) -> name
+    | None -> valueName(ctx, nr)
 
 
 /// Whether a function type prints in parentheses: `(A -> B) -> R` needs them, `List<A -> B>` does not.
@@ -1865,8 +1895,8 @@ let pipeExprDoc(ctx: Context, p: LanguageTools.ProgramTypes.PipeExpr): Stdlib.Pr
       Stdlib.Pretty.Doc.Concat(
         txt($"fun v -> v {infix(infixOp)} "),
         if exprPower(e) < 100 then parenthesized(ctx, e) else exprDoc(ctx, e)))
-  | EPipeFnCall(_id, fnName, typeArgs, args, _) ->
-    let fnNamePart = NameResolution.fnName(ctx, fnName)
+  | EPipeFnCall(id, fnName, typeArgs, args, _) ->
+    let fnNamePart = NameResolution.fnNameAt(ctx, id, fnName)
     let head = Stdlib.Pretty.Doc.Concat(txt(fnNamePart), typeArgumentsDoc(ctx, typeArgs))
     applied(head, args)
   | EPipeEnum(_id, typeName, caseName, fields) ->
@@ -2425,8 +2455,8 @@ let exprDocBare(ctx: Context, e: LanguageTools.ProgramTypes.Expr): Stdlib.Pretty
     Stdlib.Pretty.concatAll([ Stdlib.Pretty.text("[ ..."), inner, Stdlib.Pretty.text(" ]") ])
   // The commonest nodes first: a match tries its arms in order.
   | EVariable(_id, name) -> docOfText(formatName(name))
-  | EFnName(_id, fnName, _, []) -> docOfText(NameResolution.fnName(ctx, fnName))
-  | EValue(_id, value) -> docOfText(NameResolution.valueName(ctx, value))
+  | EFnName(id, fnName, _, []) -> docOfText(NameResolution.fnNameAt(ctx, id, fnName))
+  | EValue(id, value) -> docOfText(NameResolution.valueNameAt(ctx, id, value))
   | EString(id, segments)
     when Stdlib.Bool.not(Stdlib.Dict.isEmpty(ctx.tripleQuoted))
          && Stdlib.Dict.containsKey(ctx.tripleQuoted, Stdlib.display(id)) ->
@@ -2932,7 +2962,7 @@ let exprString(ctx: Context, e: LanguageTools.ProgramTypes.Expr): String =
   // The commonest nodes first: a match tries its arms in order.
   | EVariable(_id, name) -> formatName(name)
   // `Stdlib.List.map<Int64, Int64>`, uncalled, keeps its type args.
-  | EFnName(_id, fnName, _, typeArgs) ->
+  | EFnName(id, fnName, _, typeArgs) ->
     let typeArgsPart =
       match typeArgs with
       | [] -> ""
@@ -2942,8 +2972,8 @@ let exprString(ctx: Context, e: LanguageTools.ProgramTypes.Expr): String =
         |> Stdlib.String.join(", ")
         |> (fun parts -> $"<{parts}>")
 
-    $"{NameResolution.fnName(ctx, fnName)}{typeArgsPart}"
-  | EValue(_id, value) -> NameResolution.valueName(ctx, value)
+    $"{NameResolution.fnNameAt(ctx, id, fnName)}{typeArgsPart}"
+  | EValue(id, value) -> NameResolution.valueNameAt(ctx, id, value)
   | EUnit(_id) -> "()"
   | EBool(_id, b) -> Stdlib.display(b)
   | EInt8(id, i) -> Stdlib.display(i) + suffix(ctx, id, "s8")

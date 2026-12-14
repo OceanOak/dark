@@ -24,6 +24,11 @@ Functions must have a type for each parameter and for the return value.
 `let total(price, count) = ...` and `let total price count = ...` are both parse
 errors.
 
+When `search` shows `List.map`, open it with `view List.map`. If your project
+adds `Me.List.map`, search and view show `Me.List.map` and @Stdlib.List.map.
+Existing calls keep their hashes. These short names are for reading.
+Use `view --raw` for editable source and `search --json` for full names.
+
 ## Calls
 
 Calls are written as the function's name, followed by the arguments in

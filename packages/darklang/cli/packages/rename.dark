@@ -19,26 +19,8 @@ let referenceAt(
   branchId: Uuid,
   location: LanguageTools.ProgramTypes.PackageLocation)
   : Option<LanguageTools.ProgramTypes.Reference> =
-  let modulePath = Stdlib.List.prepend(location.modules, location.owner)
-  let results = Query.searchExactMatch(branchId, modulePath, location.name)
-  match results.fns with
-  | [i, ...] -> Some(LanguageTools.ProgramTypes.Reference.PackageFn(i.entity.hash))
-  | [] ->
-    match results.types with
-    | [i, ...] -> Some(LanguageTools.ProgramTypes.Reference.PackageType(i.entity.hash))
-    | [] ->
-      match results.values with
-      | [i, ...] -> Some(LanguageTools.ProgramTypes.Reference.PackageValue(i.entity.hash))
-      | [] ->
-        match results.traits with
-        | [i, ...] -> Some(LanguageTools.ProgramTypes.Reference.PackageTrait(i.entity.hash))
-        | [] ->
-          match results.impls with
-          | [i, ...] -> Some(LanguageTools.ProgramTypes.Reference.PackageTraitImpl(i.entity.hash))
-          | [] ->
-            match results.tests with
-            | [i, ...] -> Some(LanguageTools.ProgramTypes.Reference.PackageTest(i.entity.hash))
-            | [] -> None
+  SCM.PackageOps.liveBindingFor(branchId, location)
+  |> Stdlib.Option.map(fun binding -> Stdlib.Tuple2.second(SCM.PackageOps.sourceOfBinding(binding)))
 
 
 let execute(state: AppState, args: List<String>): AppState =
@@ -46,10 +28,7 @@ let execute(state: AppState, args: List<String>): AppState =
   | [oldName, newName] ->
     let here = state.packageData.currentLocation
     let branchId = state.currentBranchId
-    match Location.parseFrom(branchId, here, oldName), Location.parseFrom(
-            branchId,
-            here,
-            newName) with
+    match ItemPath.address(branchId, here, oldName), ItemPath.address(branchId, here, newName) with
     | Error(e), _ ->
       printErr($"the name to rename: {e}")
       { state with exitCode = 1 }
@@ -57,9 +36,7 @@ let execute(state: AppState, args: List<String>): AppState =
       printErr($"the new name: {e}")
       { state with exitCode = 1 }
     | Ok(oldLoc), Ok(newLoc) ->
-      let dotted(l: LanguageTools.ProgramTypes.PackageLocation): String =
-        PrettyPrinter.ProgramTypes.PackageLocation.packageLocation(l)
-
+      let dotted(l: LanguageTools.ProgramTypes.PackageLocation): String = ItemPath.storedName(l)
       if dotted(oldLoc) == dotted(newLoc) then
         printOk($"{dotted(oldLoc)} already has that name -- nothing to do.")
         state
@@ -92,13 +69,16 @@ let execute(state: AppState, args: List<String>): AppState =
   | _ ->
     printErr("`dark rename` takes a name and a new name.")
     Stderr.usage("rename <name> <new-name>")
-    Stderr.note("  both names are relative to where you are (`dark nav` moves).")
+    Stderr.note("  use full names, bare local names, or ./ for a relative path.")
     { state with exitCode = 1 }
 
 
 let help(_state: AppState): String =
   [ ""
     "  dark rename <name> <new-name>"
+    ""
+    "  Both names start at the owner. Use a bare name for a sibling or ./ for"
+    "  a relative path, for example ./Sub.newName."
     ""
     "  The item and its callers keep their content hashes. References on this"
     "  branch use the new name, and subsequent edits keep reaching those callers."
@@ -112,7 +92,4 @@ let help(_state: AppState): String =
 
 
 let complete(state: AppState, args: List<String>): List<Completion.CompletionItem> =
-  match args with
-  | [] -> Nav.complete(state, args)
-  | [_] -> Nav.complete(state, args)
-  | _ -> []
+  ItemPath.completeTarget(state, args)

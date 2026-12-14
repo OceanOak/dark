@@ -379,21 +379,66 @@ let authorWith
     let inserted = storeAndFoldOn ctx branch source tsFor (fun _ -> None) ops
     int64 (List.length inserted))
 
-/// Author <param ops> onto <param branch>'s draft, stamped fresh, and fold them. Returns how many
-/// were newly stored: an op the branch already holds counts 0. Saved reference names that do not
-/// describe their declaration are refused here, whoever wrote them.
-let authorOn
+/// An edit starts from both a binding and the location's own doc overrides.
+/// These include parameter names and are deliberately outside the content hash.
+type EditTarget =
+  { location : PT.PackageLocation
+    original : PT.Reference
+    stamp : string
+    docs : List<PT.DocPart * string> }
+
+/// Compare inside the same write transaction as the fold. An identical body
+/// can have been rebound, and doc-only edits leave the binding unchanged.
+let private stillCurrent (ctx : Ctx) (branch : PT.BranchId) (edit : EditTarget) =
+  let bind cmd =
+    pLoc cmd edit.location
+    Layers.bind cmd branch true
+
+  let (Hash hash) = edit.original.hash
+  let current =
+    textOption
+      ctx
+      (Layers.view "$" Layers.locations
+       + " SELECT item_hash FROM visible
+           WHERE owner = $owner AND modules = $modules AND name = $name
+             AND item_type = $kind AND COALESCE(origin_ts, '') = $stamp")
+      (fun cmd ->
+        bind cmd
+        p cmd "$kind" (edit.original.kind.toString ())
+        p cmd "$stamp" edit.stamp)
+
+  if current <> Some hash then
+    false
+  else
+    let rows =
+      texts
+        ctx
+        (Layers.view "$" Layers.docs
+         + " SELECT kind || ':' || within, text FROM visible
+             WHERE owner = $owner AND modules = $modules AND name = $name")
+        bind
+    let expected =
+      edit.docs
+      |> List.map (fun (part, text) -> $"{Docs.kind part}:{Docs.within part}", text)
+    List.sort rows = List.sort expected
+
+
+/// Call after validating the ops and their reference names.
+let private authorValidated
+  (expected : Option<EditTarget>)
   (branch : PT.BranchId)
   (source : string)
   (ops : List<PT.PackageOp>)
-  : int64 =
+  : Result<List<PT.PackageOp>, string> =
   if List.isEmpty ops then
-    0L
+    Ok []
   else
-    match ReferenceNamesContent.validate ops with
-    | Some reason -> Exception.raiseInternal reason []
-    | None ->
-      inTransaction (fun ctx ->
+    inTransaction (fun ctx ->
+      match expected with
+      | Some binding when not (stillCurrent ctx branch binding) ->
+        Error
+          "the declaration changed or moved during the edit. Read it again before retrying."
+      | _ ->
         let ops = restateOrDrop ctx branch ops
         // Stamps in list order, so sequential edits within one millisecond keep their order.
         let stamps =
@@ -408,7 +453,23 @@ let authorOn
             (fun id -> Map.tryFind id stamps |> Option.defaultWith nextOriginTs)
             (fun _ -> None)
             ops
-        int64 (List.length inserted))
+        Ok inserted)
+
+
+/// Author <param ops> onto <param branch>'s draft, stamped fresh, and fold them. Returns how many
+/// were newly stored: an op the branch already holds counts 0. Saved reference names that do not
+/// describe their declaration are refused here, whoever wrote them.
+let authorOn
+  (branch : PT.BranchId)
+  (source : string)
+  (ops : List<PT.PackageOp>)
+  : int64 =
+  match ReferenceNamesContent.validate ops with
+  | Some reason -> Exception.raiseInternal reason []
+  | None ->
+    match authorValidated None branch source ops with
+    | Ok inserted -> int64 (List.length inserted)
+    | Error reason -> Exception.raiseInternal reason []
 
 
 let reservedOwnerViolation = OpValidation.reservedOwnerViolation
@@ -474,9 +535,10 @@ let insertAndApplyOps (ops : List<PT.PackageOp>) : int64 =
 
 let private insertCheckedOps
   (reservedOwnersAllowed : bool)
+  (expected : Option<EditTarget>)
   (branch : PT.BranchId)
   (ops : List<PT.PackageOp>)
-  : Result<int64, string> =
+  : Result<List<PT.PackageOp>, string> =
   // Reserved names on every branch: bundled code changes only by propagation, which does not come
   // through here, and by `insertBundledOps`. Placeholder hashes are main's question; a branch
   // repairs them before a merge.
@@ -492,21 +554,27 @@ let private insertCheckedOps
   | None ->
     match ReferenceNamesContent.validate ops with
     | Some reason -> Error reason
-    | None ->
-      let count = authorOn branch "op" ops
-      Ok count
+    | None -> authorValidated expected branch "op" ops
 
 /// Safely insert package operations submitted by RUNNING Dark code. On main, rejects protected
 /// `Darklang` bindings and unstabilized hashes before insertion; trusted seeding does not come through
 /// here.
 let insertUntrustedOps (branch : PT.BranchId) (ops : List<PT.PackageOp>) =
-  insertCheckedOps false branch ops
+  insertCheckedOps false None branch ops |> Result.map (List.length >> int64)
+
+/// Save an edit only if the original binding is still current.
+let insertEditOps
+  (expected : EditTarget)
+  (branch : PT.BranchId)
+  (ops : List<PT.PackageOp>)
+  : Result<List<PT.PackageOp>, string> =
+  insertCheckedOps false (Some expected) branch ops
 
 /// `insertUntrustedOps` that lets `Darklang` names change, for `LocalExec apply-package-edits`
 /// alone: the dev build landing edits to `packages/`, the source a reload loads them from. No
 /// `dark` process can reach it.
 let insertBundledOps (branch : PT.BranchId) (ops : List<PT.PackageOp>) =
-  insertCheckedOps true branch ops
+  insertCheckedOps true None branch ops |> Result.map (List.length >> int64)
 
 
 /// <param ops>, with each `Add*` of <param ops0> that they leave out but still bind put back just

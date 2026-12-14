@@ -107,7 +107,7 @@ type SaveMode =
   | Import(String)
 
   /// `dark edit`, which saves one declaration through its module.
-  | Edit
+  | Edit(original: SCM.PackageOps.EditTarget)
 
   /// `defineBundled`, for the dev build.
   | DevBuild
@@ -284,7 +284,29 @@ let save(state: AppState, modulePath: String, source: String, mode: SaveMode): A
         let refused =
           Errors.reportUnresolvedNames(branchId, home, "nothing was saved", unresolvedNames)
 
-        if bundled && Stdlib.Bool.not(Stdlib.List.isEmpty(unresolvedNames)) then
+        // A patch can change the declaration header too. Verify the binding
+        // produced by lowering before any of its ops reach the store.
+        let wrongTarget =
+          match mode with
+          | Edit(original) ->
+            let (target, reference) = SCM.PackageOps.sourceOfBinding(original.binding)
+            let matches =
+              ops
+              |> Stdlib.List.any(fun op ->
+                match op with
+                | SetName(loc, ref, _) ->
+                  loc == target
+                  && LanguageTools.ProgramTypes.Reference.kind(ref)
+                     == LanguageTools.ProgramTypes.Reference.kind(reference)
+                | _ -> false)
+
+            Stdlib.List.length(declarations) != 1 || !matches
+          | _ -> false
+
+        if wrongTarget then
+          printErr("An edit must replace only the named declaration with the same kind and name.")
+          failed(state)
+        else if bundled && Stdlib.Bool.not(Stdlib.List.isEmpty(unresolvedNames)) then
           failed(state)
         else if refused then
           failed(state)
@@ -299,11 +321,16 @@ let save(state: AppState, modulePath: String, source: String, mode: SaveMode): A
                 |> Stdlib.Option.map(fun hash -> (item.location, item.kind, hash)))
 
           // Stabilize and store the module as one mutually recursive batch.
-          match SCM.PackageOps.addAuthored(branchId, ops) with
+          let expected =
+            match mode with
+            | Edit(original) -> Some(original)
+            | _ -> None
+
+          match SCM.PackageOps.addAuthoredIfCurrent(branchId, ops, expected) with
           | Error(message) ->
             printErr($"Not saved: {message}")
             { state with exitCode = 1 }
-          | Ok(authored) ->
+          | Ok((authored, editedParts)) ->
             let report = authored.report
             let followed =
               Propagate.repointSaved(
@@ -319,7 +346,20 @@ let save(state: AppState, modulePath: String, source: String, mode: SaveMode): A
               else
                 state
 
-            let docsUpdated = landDocEdits(branchId, ops)
+            let docsUpdated =
+              match mode with
+              | Edit(_) ->
+                if
+                  Stdlib.List.any(editedParts, fun part ->
+                    match part with
+                    | ParameterName(_) -> false
+                    | _ -> true)
+                then
+                  1
+                else
+                  0
+              | _ -> landDocEdits(branchId, ops)
+
             let deprecationNotes =
               previouslyDeprecated
               |> Stdlib.List.filterMap(fun((location, kind, hash)) ->
@@ -367,10 +407,7 @@ let save(state: AppState, modulePath: String, source: String, mode: SaveMode): A
 
             let updatedName =
               match mode, definedNames, updates with
-              | Edit, [_], [item] ->
-                let loc = item.location
-                let parts = Stdlib.List.prepend(loc.modules, loc.owner)
-                Some(Stdlib.String.join(Stdlib.List.append(parts, loc.name), "."))
+              | Edit(_), [_], [item] -> Some(ItemPath.storedName(item.location))
               | _ -> None
 
             if count > 0 || unchangedDeprecated == 0 then
@@ -455,21 +492,15 @@ let save(state: AppState, modulePath: String, source: String, mode: SaveMode): A
 
             // Name what did not, so a rejected declaration is something you find out now rather than
             // the next time you call it.
-            // `declarationName` returns an Option, so unwrap with filterMap before comparing:
-            // `List.contains` against a list of Options silently never matches, which would report
-            // every declaration as missing.
-            // An impl's declaration name is `<Type>.<Trait>`; its SetName carries the
-            // trait as the location's name, so compare on the last segment.
+            // Only implementations have a synthetic Type.Trait name. A
+            // literal dot in an ordinary declaration is part of its name.
             let missing =
               declarations
-              |> Stdlib.List.filterMap(fun d -> declarationName(Stdlib.Tuple2.second(d)))
-              |> Stdlib.List.filter(fun n ->
-                let leaf =
-                  Stdlib.String.split(n, ".")
-                  |> Stdlib.List.last
-                  |> Stdlib.Option.withDefault(n)
-
-                Stdlib.Bool.not(Stdlib.List.contains(definedNames, leaf)))
+              |> Stdlib.List.filterMap(fun((_, decl)) ->
+                match decl with
+                | Impl(i) -> Some(i.trait_.typ.name)
+                | _ -> declarationName(decl))
+              |> Stdlib.List.filter(fun name -> !Stdlib.List.contains(definedNames, name))
 
             let shown = Stdlib.String.join(home, ".")
             let left =
@@ -529,16 +560,6 @@ let readAndSave(state: AppState, modulePath: String, sourcePath: String, mode: S
     printErr(message)
     failed(state)
   | Ok(source) -> save(state, modulePath, source, mode)
-
-
-/// Save replacement source for an edit.
-let saveEdit(state: AppState, modulePath: String, source: String): AppState =
-  save(state, modulePath, source, SaveMode.Edit)
-
-
-/// Read replacement source from a file or stdin and save it as an edit.
-let readAndSaveEdit(state: AppState, modulePath: String, sourcePath: String): AppState =
-  readAndSave(state, modulePath, sourcePath, SaveMode.Edit)
 
 
 /// `import` for `LocalExec apply-package-edits`, which lands the dev build's edits to `packages/` on

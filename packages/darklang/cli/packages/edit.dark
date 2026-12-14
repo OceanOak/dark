@@ -43,10 +43,11 @@ let itemLocation(location: PackageLocation): Option<LanguageTools.ProgramTypes.P
 /// Read the replacement source and apply it as an edit.
 let applyFile(
   state: AppState,
+  original: SCM.PackageOps.EditTarget,
   loc: LanguageTools.ProgramTypes.PackageLocation,
   path: String)
   : AppState =
-  ModuleCommand.readAndSaveEdit(state, moduleArgFor(loc), path)
+  ModuleCommand.readAndSave(state, moduleArgFor(loc), path, ModuleCommand.SaveMode.Edit(original))
 
 
 /// After an edit lands: the runs that went through this function, if any. A replay recomputes
@@ -168,25 +169,25 @@ let reportPatchFailure(
 let applyPatch(
   state: AppState,
   location: PackageLocation,
-  declarationLocation: LanguageTools.ProgramTypes.PackageLocation)
+  declarationLocation: LanguageTools.ProgramTypes.PackageLocation,
+  original: SCM.PackageOps.EditTarget)
   : AppState =
   match View.rawSource(state.currentBranchId, location) with
   | Error(message) ->
     printErr(message)
     failed(state)
   | Ok(currentSource) ->
-    let name =
-      Stdlib.List.append(
-        Stdlib.List.prepend(declarationLocation.modules, declarationLocation.owner),
-        declarationLocation.name)
-      |> Stdlib.String.join(".")
-
+    let name = ItemPath.storedName(declarationLocation)
     match Stdlib.Cli.Stdin.readAll()
           |> Stdlib.Result.andThen(fun patch -> patchSource(currentSource, patch)) with
     | Error(message) -> reportPatchFailure(state, name, currentSource, message)
     | Ok(updatedSource) ->
       let updatedState =
-        ModuleCommand.saveEdit(state, moduleArgFor(declarationLocation), updatedSource)
+        ModuleCommand.save(
+          state,
+          moduleArgFor(declarationLocation),
+          updatedSource,
+          ModuleCommand.SaveMode.Edit(original))
 
       if updatedState.exitCode != 0 then
         let savedSource =
@@ -218,110 +219,114 @@ let execute(state: AppState, args: List<String>): AppState =
     printHint("`dark edit <name>` opens $EDITOR; with a <file> it applies that.")
     failed(state)
   | Ok((name, fileArg)) ->
-    match Traversal.traverse(branchId, state.packageData.currentLocation, name) with
+    match ItemPath.resolve(
+            branchId,
+            state.packageData.currentLocation,
+            name,
+            ItemPath.Use.Edit) with
     | Error(e) ->
       printErr($"Cannot edit {name}: {e}")
       failed(state)
-    | Ok(resolved) ->
-      let location = Traversal.preferType(branchId, resolved)
+    | Ok(location) ->
       match itemLocation(location) with
       | None ->
         printErr($"{name} is a module. `dark edit` takes one fn, type, value, trait, impl or test.")
         printHint("`dark import <file> /Some.Module` edits a whole module at once.")
         failed(state)
       | Some(loc) ->
-        match fileArg with
-        // No editor and no terminal: the shape a script or an agent uses.
-        | Some(file) ->
-          let result =
-            if usePatch then
-              applyPatch(state, location, loc)
-            else
-              applyFile(state, loc, file)
+        match SCM.PackageOps.liveBindingFor(branchId, loc) with
+        | Some(binding) when ItemPath.atKind(loc, SCM.Deps.kindOf(binding.itemType)) == location ->
+          let original = SCM.PackageOps.editTarget(branchId, binding)
+          match fileArg with
+          // No editor and no terminal: the shape a script or an agent uses.
+          | Some(file) ->
+            let result =
+              if usePatch then
+                applyPatch(state, location, loc, original)
+              else
+                applyFile(state, original, loc, file)
 
-          if result.exitCode == 0 then printTraceHint(result, location) else ()
-          result
-        | None ->
-          // An editor needs a terminal on both ends. Without one it starts anyway, paints
-          // control sequences into whatever it was piped to and reads keys from nowhere, so
-          // ask before spawning rather than after. The file form needs no terminal at all,
-          // which is what to point at.
-          match Stdlib.Cli.Tui.TerminalSupport.current() with
-          | Unavailable(reason) ->
-            printErr($"Cannot open an editor: {reason}.")
-            printHint($"`dark view {name} --raw > f`, change f, then `dark edit {name} f`.")
-            failed(state)
-          | Available ->
-            match View.rawSource(branchId, location) with
-            | Error(e) ->
-              printErr($"Cannot edit {name}: {e}")
+            if result.exitCode == 0 then printTraceHint(result, location) else ()
+            result
+          | None ->
+            // An editor needs a terminal on both ends. Without one it starts anyway, paints
+            // control sequences into whatever it was piped to and reads keys from nowhere, so
+            // ask before spawning rather than after. The file form needs no terminal at all,
+            // which is what to point at.
+            match Stdlib.Cli.Tui.TerminalSupport.current() with
+            | Unavailable(reason) ->
+              printErr($"Cannot open an editor: {reason}.")
+              printHint($"`dark view {name} --raw > f`, change f, then `dark edit {name} f`.")
               failed(state)
-            | Ok(before) ->
-              match Stdlib.Cli.Dir.createTemp() with
+            | Available ->
+              match View.rawSource(branchId, location) with
               | Error(e) ->
-                printErr($"Cannot edit {name}: no temp directory ({Stdlib.display(e)})")
+                printErr($"Cannot edit {name}: {e}")
                 failed(state)
-              | Ok(dir) ->
-                let path = $"{dir}/{loc.name}.dark"
-                match Stdlib.Cli.File.writeText(path, before) with
+              | Ok(before) ->
+                match Stdlib.Cli.Dir.createTemp() with
                 | Error(e) ->
-                  printErr($"Cannot edit {name}: could not write {path} ({Stdlib.display(e)})")
+                  printErr($"Cannot edit {name}: no temp directory ({Stdlib.display(e)})")
                   failed(state)
-                | Ok(_) ->
-                  let editor = editorCommand()
-                  match Stdlib.Cli.Process.runInteractive(editor, [ path ]) with
+                | Ok(dir) ->
+                  let path = $"{dir}/declaration.dark"
+                  match Stdlib.Cli.File.writeText(path, before) with
                   | Error(e) ->
-                    printErr($"Could not run `{editor}`: {Stdlib.display(e)}")
-                    printHint($"set $EDITOR, or edit {path} and run `dark edit {name} {path}`.")
+                    printErr($"Cannot edit {name}: could not write {path} ({Stdlib.display(e)})")
                     failed(state)
-                  | Ok(code) when code != 0 ->
-                    // A non-zero editor is how you say "forget it" in most of them. The store
-                    // is left alone and so is the file, so a long edit is not thrown away on a
-                    // stray exit code.
-                    printErr($"`{editor}` exited {Stdlib.display(code)}; nothing applied.")
-                    Stdlib.printErrorLine(
-                      Stdlib.Cli.UI.Colors.dimText($"  Your edit is still at {path}."))
-
-                    state
                   | Ok(_) ->
-                    match Stdlib.Cli.File.readText(path) with
+                    let editor = editorCommand()
+                    match Stdlib.Cli.Process.runInteractive(editor, [ path ]) with
                     | Error(e) ->
-                      printErr($"Could not read back {path}: {Stdlib.display(e)}")
+                      printErr($"Could not run `{editor}`: {Stdlib.display(e)}")
+                      printHint($"set $EDITOR, or edit {path} and run `dark edit {name} {path}`.")
                       failed(state)
-                    | Ok(after) ->
-                      if Stdlib.String.trim(after) == Stdlib.String.trim(before) then
-                        let _ = Stdlib.Cli.Dir.deleteRecursive(dir)
-                        Stdlib.printLine(Stdlib.Cli.UI.Colors.success("no change."))
-                        state
-                      else
-                        let result = applyFile(state, loc, path)
+                    | Ok(code) when code != 0 ->
+                      // A non-zero editor is how you say "forget it" in most of them. The store
+                      // is left alone and so is the file, so a long edit is not thrown away on a
+                      // stray exit code.
+                      printErr($"`{editor}` exited {Stdlib.display(code)}; nothing applied.")
+                      Stdlib.printErrorLine(
+                        Stdlib.Cli.UI.Colors.dimText($"  Your edit is still at {path}."))
 
-                        // Whether the apply LANDED, asked by comparing against what the item was
-                        // BEFORE. Comparing against what you typed would be wrong nearly always,
-                        // since the store pretty-prints; comparing against the old source is
-                        // robust, because anything landing changes it.
-                        //
-                        // The temp file is the only copy of an interactive edit, so it survives
-                        // a rejection and the path is printed. On success it goes: a temp path
-                        // after every edit is clutter you learn to skip, and clutter you skip is
-                        // where a real warning goes to hide.
-                        let landed =
-                          match View.rawSource(branchId, location) with
-                          | Ok(now) -> Stdlib.String.trim(now) != Stdlib.String.trim(before)
-                          | Error(_) -> false
+                      state
+                    | Ok(_) ->
+                      match Stdlib.Cli.File.readText(path) with
+                      | Error(e) ->
+                        printErr($"Could not read back {path}: {Stdlib.display(e)}")
+                        failed(state)
+                      | Ok(after) ->
+                        if Stdlib.String.trim(after) == Stdlib.String.trim(before) then
+                          let _ = Stdlib.Cli.Dir.deleteRecursive(dir)
+                          Stdlib.printLine(Stdlib.Cli.UI.Colors.success("no change."))
+                          state
+                        else
+                          // A concurrent change is not evidence that our save landed.
+                          // Keep the only copy of the draft on every failed save.
+                          let result =
+                            match View.rawSource(branchId, location) with
+                            | Ok(current) when current == before ->
+                              ModuleCommand.save(
+                                state,
+                                moduleArgFor(loc),
+                                after,
+                                ModuleCommand.SaveMode.Edit(original))
+                            | _ ->
+                              printErr(
+                                "The declaration changed or moved during the edit. Read it again before retrying.")
 
-                        let _ =
-                          if landed then
+                              failed(state)
+
+                          if result.exitCode == 0 then
                             printTraceHint(result, location)
-                            Stdlib.Cli.Dir.deleteRecursive(dir) |> Stdlib.Result.toOption
+                            let _ = Stdlib.Cli.Dir.deleteRecursive(dir)
+                            result
                           else
-                            Stdlib.printErrorLine(
-                              Stdlib.Cli.UI.Colors.dimText(
-                                $"  nothing landed; your edit is still at {path}"))
-
-                            None
-
-                        result
+                            Stderr.note($"  Your edit is still at {path}.")
+                            result
+        | _ ->
+          printErr($"Cannot edit {name}: the declaration changed or moved.")
+          failed(state)
 
 
 let help(_state: AppState): String =
@@ -329,6 +334,12 @@ let help(_state: AppState): String =
     "  dark edit <name>           open $EDITOR on the declaration, apply on save"
     "  dark edit <name> <file|-> apply a file or full declaration from stdin"
     "  dark edit <name> --patch - apply a context patch from stdin"
+    ""
+    "  Include the owner, for example Me.List.map. From a module use a bare name"
+    "  or ./List.map for a relative path. Short search labels are for `view`."
+    "  Use Me.List.map or /Me/List/map for a nested item. Me.List/map names"
+    "  a declaration whose name contains a literal slash."
+    "  Quote literal dots with backticks, for example dark edit 'Me.`List.map`'."
     ""
     "  The file holds one declaration, the same form `dark import` takes."
     "  `dark view <name> --raw` prints exactly that form, so reading an item,"
@@ -389,4 +400,4 @@ let help(_state: AppState): String =
 
 
 let complete(state: AppState, args: List<String>): List<Completion.CompletionItem> =
-  View.complete(state, args)
+  ItemPath.completeTarget(state, Stdlib.List.filter(args, fun arg -> arg != "--patch"))

@@ -205,7 +205,7 @@ test editRefusesWhatItCannotEdit = Instance.withInstance(fun i ->
 
   // An instance's commands run with no terminal on stdin, which is exactly the case
   // `edit` with no file has to refuse. An editor started here would paint into nothing.
-  let noTerminal = Instance.output(i, [ "edit", "Stdlib.List.head" ])
+  let noTerminal = Instance.output(i, [ "edit", "Darklang.Stdlib.List.head" ])
   if
     Stdlib.String.contains(noTerminal, "Cannot open an editor")
     && Stdlib.String.contains(

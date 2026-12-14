@@ -31,7 +31,11 @@ let execute(state: AppState, args: List<String>): AppState =
       failed(state)
   | [pathArg] ->
     let branchId = state.currentBranchId
-    match Traversal.traverse(branchId, state.packageData.currentLocation, pathArg) with
+    match ItemPath.resolve(
+            branchId,
+            state.packageData.currentLocation,
+            pathArg,
+            ItemPath.Use.Navigate) with
     | Error(errorMsg) ->
       printErr($"Navigation to {pathArg} failed: {errorMsg}")
       failed(state)
@@ -60,9 +64,13 @@ let complete(state: AppState, args: List<String>): List<Completion.CompletionIte
   match args with
   | [] ->
     // No args - complete from current location
-    Traversal.completePartialPath(branchId, state.packageData.currentLocation, "")
+    ItemPath.complete(branchId, state.packageData.currentLocation, "", ItemPath.Use.Navigate)
   | [partialPath] ->
-    Traversal.completePartialPath(branchId, state.packageData.currentLocation, partialPath)
+    ItemPath.complete(
+      branchId,
+      state.packageData.currentLocation,
+      partialPath,
+      ItemPath.Use.Navigate)
   | _ ->
     // Too many arguments
     []
@@ -81,6 +89,7 @@ let help(_state: AppState): String =
     "  nav ..               - Go to parent"
     "  nav ../..            - Go to grandparent"
     "  nav Submodule        - Go to a submodule of current location"
+    "  nav ./Sub/Child      - Follow a nested path from here"
     "  nav Stdlib/List      - Go to Stdlib.List module"
     "  nav equals           - Go to equals function"
     "  nav Option           - Go to Option type" ]

@@ -313,7 +313,7 @@ val streamRows: List<(List<String> * UInt8 * Stream * Stream)> =
     (
       [ "search", "Stdlib.List.map" ],
       0,
-      Stream.Says("Darklang.Stdlib.List.map"),
+      Stream.Says("List.map "),
       Stream.Says("--with-docs"))
 
     ([ "search", "zzzqqq" ], 0, Stream.Silent, Stream.Says("No results found"))

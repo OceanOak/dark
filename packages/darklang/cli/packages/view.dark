@@ -28,36 +28,23 @@ let resolveReplacementName(branchId: Uuid, ref: LanguageTools.ProgramTypes.Refer
 /// Reading an item and writing it back should be a pipe. Stripping a trailer and a
 /// prefix with `sed` is a screen-scrape: it works until the display changes.
 let rawSource(branchId: Uuid, location: PackageLocation): Result<String, String> =
-  let sourceOf(loc: LanguageTools.ProgramTypes.PackageLocation): Result<String, String> =
-    let modulePath = Stdlib.List.prepend(loc.modules, loc.owner)
-    // `preferredLocation`, so a shared body is headed with the name asked for.
-    let ctx =
-      { PrettyPrinter.ProgramTypes.Context.forModule(branchId, modulePath) with
-          width = PrettyPrinter.ProgramTypes.sourceWidth
-          preferredLocation = Some(loc) }
-
-    let results = Query.searchExactMatch(branchId, modulePath, loc.name)
-    match results.fns, results.types, results.values, results.tests with
-    | [item, ...], _, _, _ -> Ok(PrettyPrinter.ProgramTypes.packageFn(ctx, item.entity))
-    | _, [item, ...], _, _ -> Ok(PrettyPrinter.ProgramTypes.packageType(ctx, item.entity))
-    | _, _, [item, ...], _ -> Ok(PrettyPrinter.ProgramTypes.packageValue(ctx, item.entity))
-    | _, _, _, [item, ...] -> Ok(PrettyPrinter.ProgramTypes.packageTest(ctx, item.entity))
-    | _ ->
-      match results.traits, results.impls with
-      | [item, ...], _ -> Ok(PrettyPrinter.ProgramTypes.packageTrait(ctx, item.entity))
-      | _, [item, ...] -> Ok(PrettyPrinter.ProgramTypes.packageImpl(ctx, item.entity))
-      | _ ->
-        let where = PrettyPrinter.ProgramTypes.PackageLocation.packageLocation(loc)
-        Error($"nothing at {where}")
+  let sourceOf(
+    loc: LanguageTools.ProgramTypes.PackageLocation,
+    kind: LanguageTools.ProgramTypes.ItemKind) =
+    match moduleDecl(branchId, [ loc.owner, ...loc.modules ], kind, loc.name) with
+    | Some(src) -> Ok(src)
+    | None ->
+      let where = PrettyPrinter.ProgramTypes.PackageLocation.packageLocation(loc)
+      Error($"nothing at {where}")
 
   match Traversal.preferType(branchId, location) with
   | Module(path) -> moduleSource(branchId, path)
-  | Type(loc) -> sourceOf(loc)
-  | Value(loc) -> sourceOf(loc)
-  | Function(loc) -> sourceOf(loc)
-  | Trait(loc) -> sourceOf(loc)
-  | Impl(loc) -> sourceOf(loc)
-  | Test(loc) -> sourceOf(loc)
+  | Type(loc) -> sourceOf(loc, LanguageTools.ProgramTypes.ItemKind.Type)
+  | Value(loc) -> sourceOf(loc, LanguageTools.ProgramTypes.ItemKind.Value)
+  | Function(loc) -> sourceOf(loc, LanguageTools.ProgramTypes.ItemKind.Fn)
+  | Trait(loc) -> sourceOf(loc, LanguageTools.ProgramTypes.ItemKind.Trait)
+  | Impl(loc) -> sourceOf(loc, LanguageTools.ProgramTypes.ItemKind.TraitImpl)
+  | Test(loc) -> sourceOf(loc, LanguageTools.ProgramTypes.ItemKind.Test)
 
 
 /// The <param kind> named <param name> in the module at <param path>, printed for `dark import`.
@@ -85,31 +72,33 @@ let moduleDecl(
           width = PrettyPrinter.ProgramTypes.sourceWidth
           preferredLocation = Some(loc) }
 
+    // A search also finds modules with an omitted owner. Never use a
+    // different binding as the source for an edit, even for a shared hash.
     let r = Query.searchExactMatch(branchId, path, name)
     match kind with
     | Type ->
       r.types
-      |> Stdlib.List.head
+      |> Stdlib.List.findFirst(fun item -> item.location == loc)
       |> Stdlib.Option.map(fun item -> PrettyPrinter.ProgramTypes.packageType(ctx, item.entity))
     | Trait ->
       r.traits
-      |> Stdlib.List.head
+      |> Stdlib.List.findFirst(fun item -> item.location == loc)
       |> Stdlib.Option.map(fun item -> PrettyPrinter.ProgramTypes.packageTrait(ctx, item.entity))
     | Value ->
       r.values
-      |> Stdlib.List.head
+      |> Stdlib.List.findFirst(fun item -> item.location == loc)
       |> Stdlib.Option.map(fun item -> PrettyPrinter.ProgramTypes.packageValue(ctx, item.entity))
     | Fn ->
       r.fns
-      |> Stdlib.List.head
+      |> Stdlib.List.findFirst(fun item -> item.location == loc)
       |> Stdlib.Option.map(fun item -> PrettyPrinter.ProgramTypes.packageFn(ctx, item.entity))
     | TraitImpl ->
       r.impls
-      |> Stdlib.List.head
+      |> Stdlib.List.findFirst(fun item -> item.location == loc)
       |> Stdlib.Option.map(fun item -> PrettyPrinter.ProgramTypes.packageImpl(ctx, item.entity))
     | Test ->
       r.tests
-      |> Stdlib.List.head
+      |> Stdlib.List.findFirst(fun item -> item.location == loc)
       |> Stdlib.Option.map(fun item -> PrettyPrinter.ProgramTypes.packageTest(ctx, item.entity))
 
 
@@ -118,11 +107,14 @@ let moduleDecl(
 /// impl for one of the module's types is printed with the type, since `dark import` puts it
 /// under the type's name.
 let moduleSource(branchId: Uuid, path: List<String>): Result<String, String> =
-  match moduleParts(branchId, Query.loadDeprecationSets(branchId), path) with
-  | [] ->
-    let name = Stdlib.String.join(path, ".")
-    Error($"nothing is declared in {name}")
-  | parts -> Ok(Stdlib.String.join(parts, "\n\n"))
+  match ItemPath.modulePath(branchId, path) with
+  | Error(e) -> Error(e)
+  | Ok(qualified) ->
+    match moduleParts(branchId, Query.loadDeprecationSets(branchId), qualified) with
+    | [] ->
+      let name = Stdlib.String.join(path, ".")
+      Error($"nothing is declared in {name}")
+    | parts -> Ok(Stdlib.String.join(parts, "\n\n"))
 
 
 let moduleParts(branchId: Uuid, depSets: Query.DeprecationSets, path: List<String>): List<String> =
@@ -134,6 +126,7 @@ let moduleParts(branchId: Uuid, depSets: Query.DeprecationSets, path: List<Strin
     pairs
     |> Stdlib.List.filter(fun((name, hash)) ->
       Stdlib.Bool.not(Query.isDeprecatedAt(depSets, at, name, hash)))
+    |> Stdlib.List.uniqueBy(fun((name, _)) -> name)
     |> Stdlib.List.filterMap(fun((name, _)) -> moduleDecl(branchId, at, kind, name))
 
   let (submodules, types, values, fns, traits, _, tests) =
@@ -168,7 +161,7 @@ let moduleParts(branchId: Uuid, depSets: Query.DeprecationSets, path: List<Strin
   Stdlib.List.concat(all, nested)
 
 
-/// Print `rawSource`, or say why there is none.
+/// Print the selected declaration as source, or say why there is none.
 let printRaw(branchId: Uuid, location: PackageLocation): Unit =
   match rawSource(branchId, location) with
   | Ok(src) -> Stdlib.printLine(src)
@@ -314,6 +307,126 @@ module Tests =
     if asked then Cli.Packages.View.Tests.Show else Cli.Packages.View.Tests.Hide
 
 
+/// A project value can share a label with a standard library function.
+type DisplayRef =
+  { location: LanguageTools.ProgramTypes.PackageLocation
+    functionHash: Option<LanguageTools.ProgramTypes.Hash> }
+
+
+let referenceLocation(
+  ctx: PrettyPrinter.ProgramTypes.Context,
+  location: Option<LanguageTools.ProgramTypes.PackageLocation>,
+  kind: LanguageTools.ProgramTypes.ItemKind,
+  hash: LanguageTools.ProgramTypes.Hash)
+  : Option<LanguageTools.ProgramTypes.PackageLocation> =
+  match location with
+  | Some(loc) -> Some(loc)
+  | None ->
+    LanguageTools.PackageManager.pickLocation(
+      PrettyPrinter.ProgramTypes.Context.toPickContext(ctx),
+      LanguageTools.PackageManager.itemLocations(ctx.branchId, kind, hash))
+
+
+let functionRef(
+  ctx: PrettyPrinter.ProgramTypes.Context,
+  ref: LanguageTools.ProgramTypes.NameResolution<LanguageTools.ProgramTypes.FQFnName.FQFnName>)
+  : Option<DisplayRef> =
+  match ref.resolved with
+  | Ok(resolved) ->
+    match resolved.name with
+    | Package(hash) ->
+      referenceLocation(ctx, resolved.location, LanguageTools.ProgramTypes.ItemKind.Fn, hash)
+      |> Stdlib.Option.map(fun loc -> DisplayRef { location = loc, functionHash = Some(hash) })
+    | _ -> None
+  | Error(_) -> None
+
+
+/// A current name is safe to show only if it still denotes the recorded hash.
+let displaySpelling(
+  ctx: PrettyPrinter.ProgramTypes.Context,
+  bindings: FunctionLabel.Bindings,
+  ref: DisplayRef)
+  : Option<String> =
+  let loc = ref.location
+  let live(hash: LanguageTools.ProgramTypes.Hash) =
+    FunctionLabel.named(bindings, loc.name)
+    |> Stdlib.List.any(fun b ->
+      b.kind == LanguageTools.ProgramTypes.ItemKind.Fn && b.location == loc && b.hash == hash)
+
+  match ref.functionHash with
+  | Some(hash) when Stdlib.Option.isSome(FunctionLabel.shortModules(loc)) && !live(hash) ->
+    Some(LanguageTools.ProgramTypes.hashToString(hash))
+  | _ ->
+    match ref.functionHash, FunctionLabel.shortModules(loc) with
+    | Some(_), Some(modules) ->
+      let label = FunctionLabel.display(bindings, loc)
+      let sameModule = ctx.currentModule == Stdlib.List.prepend(loc.modules, loc.owner)
+      if sameModule && label == Stdlib.String.join(Stdlib.List.append(modules, loc.name), ".") then
+        None
+      else
+        Some(label)
+    | _ when FunctionLabel.sharesStdlibLabel(bindings, loc) -> Some(FunctionLabel.pathOf(loc))
+    | _ -> None
+
+
+/// Collect display spellings for calls, values and pipeline stages in one pass.
+let bodyContext(
+  ctx: PrettyPrinter.ProgramTypes.Context,
+  body: LanguageTools.ProgramTypes.Expr)
+  : PrettyPrinter.ProgramTypes.Context =
+  let collect(
+    nodes: List<LanguageTools.AtRestTypeChecker.NodeIds.Node>,
+    refs: List<(Int64 * DisplayRef)>)
+    : List<(Int64 * DisplayRef)> =
+    match nodes with
+    | [] -> refs
+    | [node, ...rest] ->
+      let add(
+        id: Int64,
+        name:
+          LanguageTools.ProgramTypes.NameResolution<LanguageTools.ProgramTypes.FQFnName.FQFnName>) =
+        match functionRef(ctx, name) with
+        | Some(ref) -> Stdlib.List.prepend(refs, (id, ref))
+        | None -> refs
+
+      let refs =
+        match node with
+        | Expression(EValue(id, name)) ->
+          match name.resolved with
+          | Ok(r) ->
+            match r.name with
+            | Package(hash) ->
+              match referenceLocation(
+                      ctx,
+                      r.location,
+                      LanguageTools.ProgramTypes.ItemKind.Value,
+                      hash) with
+              | Some(loc) ->
+                Stdlib.List.prepend(refs, (id, DisplayRef { location = loc, functionHash = None }))
+              | None -> refs
+            | Builtin(_) -> refs
+          | Error(_) -> refs
+        | Expression(EFnName(id, name, _, _)) -> add(id, name)
+        | Pipe(EPipeFnCall(id, name, _, _, _)) -> add(id, name)
+        | _ -> refs
+
+      let (_, children) = LanguageTools.AtRestTypeChecker.NodeIds.children(node)
+      collect(Stdlib.List.concat(children, rest), refs)
+
+  let refs = collect([ LanguageTools.AtRestTypeChecker.NodeIds.Node.Expression(body) ], [])
+  let bindings =
+    FunctionLabel.bindingsFor(ctx.branchId, refs |> Stdlib.List.map(fun((_, ref)) -> ref.location))
+
+  let spellings =
+    refs
+    |> Stdlib.List.fold(ctx.spellings, fun(acc, (id, ref)) ->
+      match displaySpelling(ctx, bindings, ref) with
+      | Some(label) -> Stdlib.Dict.set(acc, $"ref {Stdlib.display(id)}", label)
+      | None -> acc)
+
+  { ctx with spellings = spellings }
+
+
 let entityRows(branchId: Uuid, location: PackageLocation, tests: Tests): List<String> =
   match location with
   | Module(path) ->
@@ -321,7 +434,7 @@ let entityRows(branchId: Uuid, location: PackageLocation, tests: Tests): List<St
     // item's full definition to read `.location.name` is work thrown away. Submodules come back already
     // reduced to the direct children of `path`.
     let (directSubmodules, typeNames, valueNames, fnNames, traitNames, implNames, testNames) =
-      Query.allDirectDescendantNames(branchId, path)
+      ItemPath.children(branchId, path)
 
     let locationStr = formatLocation(location)
     let submodules =
@@ -423,11 +536,11 @@ let entityRows(branchId: Uuid, location: PackageLocation, tests: Tests): List<St
   | Type(name) ->
     let modulePath = Stdlib.List.prepend(name.modules, name.owner)
     let results = Query.searchExactMatch(branchId, modulePath, name.name)
-    match results.types with
-    | [] ->
+    match Stdlib.List.findFirst(results.types, fun item -> item.location == name) with
+    | None ->
       let locationStr = formatLocation(location)
       [ $"Type '{locationStr}' not found." ]
-    | [item, ...] ->
+    | Some(item) ->
       // `preferredLocation`, so a shared body is headed with the name asked for.
       let ctx =
         { terminalContext(branchId, Stdlib.List.prepend(name.modules, name.owner)) with
@@ -444,31 +557,21 @@ let entityRows(branchId: Uuid, location: PackageLocation, tests: Tests): List<St
 
           sourceRows(highlighted) ])
   | Function(name) ->
-    let modulePath = Stdlib.List.prepend(name.modules, name.owner)
-    let results = Query.searchExactMatch(branchId, modulePath, name.name)
-    match results.fns with
-    | [] ->
-      let locationStr = formatLocation(location)
-      [ $"Function '{locationStr}' not found." ]
-    | [item, ...] ->
+    match fnAt(branchId, location) with
+    | Error(e) -> [ e ]
+    | Ok(fn) ->
       // `preferredLocation`, so a shared body is headed with the name asked for.
       let ctx =
         { terminalContext(branchId, Stdlib.List.prepend(name.modules, name.owner)) with
             preferredLocation = Some(name) }
 
-      let prettyPrinted = PrettyPrinter.ProgramTypes.packageFn(ctx, item.entity)
+      let prettyPrinted = PrettyPrinter.ProgramTypes.packageFn(bodyContext(ctx, fn.body), fn)
       let highlighted = SyntaxHighlighting.highlightCode(prettyPrinted)
       let permissionLines =
-        Permissions.Command.policyLinesForHash(
-          LanguageTools.ProgramTypes.hashToString(item.entity.hash))
+        Permissions.Command.policyLinesForHash(LanguageTools.ProgramTypes.hashToString(fn.hash))
 
       Stdlib.List.flatten(
-        [ deprecationHeaderRowsFor(
-            branchId,
-            name,
-            item.entity.hash,
-            LanguageTools.ProgramTypes.ItemKind.Fn)
-
+        [ deprecationHeaderRowsFor(branchId, name, fn.hash, LanguageTools.ProgramTypes.ItemKind.Fn)
           sourceRows(highlighted)
           [ "" ]
           permissionLines |> Stdlib.List.map(Stdlib.Cli.UI.Colors.dimText)
@@ -482,25 +585,23 @@ let entityRows(branchId: Uuid, location: PackageLocation, tests: Tests): List<St
           else
             [] ])
   | Value(name) ->
-    let modulePath = Stdlib.List.prepend(name.modules, name.owner)
-    let results = Query.searchExactMatch(branchId, modulePath, name.name)
-    match results.values with
-    | [] ->
-      let locationStr = formatLocation(location)
-      [ $"Value '{locationStr}' not found." ]
-    | [item, ...] ->
+    match valueAt(branchId, name) with
+    | Error(e) -> [ e ]
+    | Ok(value) ->
       // `preferredLocation`, so a shared body is headed with the name asked for.
       let ctx =
         { terminalContext(branchId, Stdlib.List.prepend(name.modules, name.owner)) with
             preferredLocation = Some(name) }
 
-      let prettyPrinted = PrettyPrinter.ProgramTypes.packageValue(ctx, item.entity)
+      let prettyPrinted =
+        PrettyPrinter.ProgramTypes.packageValue(bodyContext(ctx, value.body), value)
+
       let highlighted = SyntaxHighlighting.highlightCode(prettyPrinted)
       Stdlib.List.flatten(
         [ deprecationHeaderRowsFor(
             branchId,
             name,
-            item.entity.hash,
+            value.hash,
             LanguageTools.ProgramTypes.ItemKind.Value)
 
           sourceRows(highlighted) ])
@@ -551,16 +652,18 @@ let entityRows(branchId: Uuid, location: PackageLocation, tests: Tests): List<St
   | Test(name) ->
     let modulePath = Stdlib.List.prepend(name.modules, name.owner)
     let results = Query.searchExactMatch(branchId, modulePath, name.name)
-    match results.tests with
-    | [] ->
+    match Stdlib.List.findFirst(results.tests, fun item -> item.location == name) with
+    | None ->
       let locationStr = formatLocation(location)
       [ $"Test '{locationStr}' not found." ]
-    | [item, ...] ->
+    | Some(item) ->
       let ctx =
         { terminalContext(branchId, Stdlib.List.prepend(name.modules, name.owner)) with
             preferredLocation = Some(name) }
 
-      let prettyPrinted = PrettyPrinter.ProgramTypes.packageTest(ctx, item.entity)
+      let prettyPrinted =
+        PrettyPrinter.ProgramTypes.packageTest(bodyContext(ctx, item.entity.body), item.entity)
+
       let highlighted = SyntaxHighlighting.highlightCode(prettyPrinted)
       Stdlib.List.flatten(
         [ deprecationHeaderRowsFor(
@@ -652,9 +755,10 @@ let fnAt(
   | Function(name) ->
     let modulePath = Stdlib.List.prepend(name.modules, name.owner)
     let results = Query.searchExactMatch(branchId, modulePath, name.name)
-    match results.fns with
-    | [item, ...] -> Ok(item.entity)
-    | [] ->
+    // The search also accepts owner-omitted paths. Only the selected binding is a match.
+    match Stdlib.List.findFirst(results.fns, fun item -> item.location == name) with
+    | Some(item) -> Ok(item.entity)
+    | None ->
       let loc = formatLocation(location)
       Error($"Function '{loc}' not found.")
   | Module(_) -> Error("that's a module; this view is for functions")
@@ -666,6 +770,17 @@ let fnAt(
   | Test(_) -> Error("that's a test; this view is for functions")
 
 
+/// A value may have the same suffix as another owner's value or function.
+let valueAt(
+  branchId: Uuid,
+  loc: LanguageTools.ProgramTypes.PackageLocation)
+  : Result<LanguageTools.ProgramTypes.PackageValue.PackageValue, String> =
+  let results = Query.searchExactMatch(branchId, [ loc.owner, ...loc.modules ], loc.name)
+  match Stdlib.List.findFirst(results.values, fun item -> item.location == loc) with
+  | Some(item) -> Ok(item.entity)
+  | None -> Error($"Value '{formatLocation(PackageLocation.Value(loc))}' not found.")
+
+
 /// The ProgramTypes tree, indented by depth. Node kinds are colored and payloads dimmed, so the shape
 /// reads at a glance and the detail is there when you look for it.
 let astRows(
@@ -674,7 +789,7 @@ let astRows(
   fn: LanguageTools.ProgramTypes.PackageFn.PackageFn)
   : List<String> =
   let ctx = PrettyPrinter.ProgramTypes.Context.forBranch(branchId)
-  PrettyPrinter.ProgramTypes.Ast.packageFn(ctx, name, fn)
+  PrettyPrinter.ProgramTypes.Ast.packageFn(bodyContext(ctx, fn.body), name, fn)
   |> Stdlib.List.map(fun l ->
     // The signature is depth 0 and the body starts at depth 0 too, so the tree reads as a block under
     // the signature rather than being pushed a level in by scaffolding that isn't there any more.
@@ -691,8 +806,12 @@ let viewCompiled(branchId: Uuid, location: PackageLocation, mode: ViewMode): Uni
   match fnAt(branchId, location) with
   | Error(e) -> printErr($"Cannot {modeName(mode)}: {e}")
   | Ok(fn) ->
-    let title = Stdlib.Cli.UI.Colors.boldText(formatLocation(location))
-    Stdlib.printLine(title)
+    let title =
+      match location with
+      | Function(loc) -> $"/{FunctionLabel.forLocation(branchId, loc)} (fn)"
+      | _ -> formatLocation(location)
+
+    Stdlib.printLine(Stdlib.Cli.UI.Colors.boldText(title))
     Stdlib.printLine("")
     match mode with
     | Ast ->
@@ -803,7 +922,7 @@ let viewOne(
       if isItemHash(p) then
         resolveHashArg(p)
       else
-        Traversal.traverse(branchId, state.packageData.currentLocation, p)
+        FunctionLabel.resolve(branchId, state.packageData.currentLocation, p)
 
   match locationResult with
   | Error(errorMsg) ->
@@ -875,13 +994,18 @@ let complete(state: AppState, args: List<String>): List<Completion.CompletionIte
     if Stdlib.String.startsWith(lastArg, "-") then
       flagCompletions(lastArg)
     else
-      Traversal.completePartialPath(branchId, state.packageData.currentLocation, lastArg)
-  | None -> Traversal.completePartialPath(branchId, state.packageData.currentLocation, "")
+      let paths =
+        ItemPath.complete(branchId, state.packageData.currentLocation, lastArg, ItemPath.Use.Read)
+
+      FunctionLabel.complete(branchId, lastArg, paths)
+  | None -> ItemPath.complete(branchId, state.packageData.currentLocation, "", ItemPath.Use.Read)
 
 
 let help(_state: AppState): String =
   [ "Usage: view [path...] [--include-tests] [--raw | --ast]"
     "View a function, type, value, trait, implementation, test or module."
+    "Use search labels like List.map here. Use --raw for editable source."
+    "Use ./ for a nested path relative to your current module, like ./List.map."
     ""
     "With path: View the specified item with syntax highlighting."
     "With several paths: View each in turn, under its name."

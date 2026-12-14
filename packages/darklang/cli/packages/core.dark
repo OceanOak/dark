@@ -51,12 +51,12 @@ let formatLocation(location: PackageLocation): String =
       "/ (root)"
     else
       $"/{Stdlib.String.join(path, ".")} (module)"
-  | Type(loc) -> $"/{PrettyPrinter.ProgramTypes.PackageLocation.packageLocation(loc)} (type)"
-  | Value(loc) -> $"/{PrettyPrinter.ProgramTypes.PackageLocation.packageLocation(loc)} (value)"
-  | Function(loc) -> $"/{PrettyPrinter.ProgramTypes.PackageLocation.packageLocation(loc)} (fn)"
-  | Trait(loc) -> $"/{PrettyPrinter.ProgramTypes.PackageLocation.packageLocation(loc)} (trait)"
-  | Impl(loc) -> $"/{PrettyPrinter.ProgramTypes.PackageLocation.packageLocation(loc)} (impl)"
-  | Test(loc) -> $"/{PrettyPrinter.ProgramTypes.PackageLocation.packageLocation(loc)} (test)"
+  | Type(loc) -> $"/{ItemPath.storedName(loc)} (type)"
+  | Value(loc) -> $"/{ItemPath.storedName(loc)} (value)"
+  | Function(loc) -> $"/{ItemPath.storedName(loc)} (fn)"
+  | Trait(loc) -> $"/{ItemPath.storedName(loc)} (trait)"
+  | Impl(loc) -> $"/{ItemPath.storedName(loc)} (impl)"
+  | Test(loc) -> $"/{ItemPath.storedName(loc)} (test)"
 
 
 /// The definition a person typed, from the arguments after the item's name.
@@ -132,125 +132,6 @@ let codeAfterComments(definition: String): String =
   |> Stdlib.String.trim
 
 
-/// Every doc comment a declaration carries, as (part, text): its own, plus one per parameter,
-/// record field or enum case.
-///
-/// Both sides of the comparison are built by this, so "what did the author write" and "what does
-/// this name say now" are the same question asked of two declarations.
-let docsOfFn(
-  fn: LanguageTools.ProgramTypes.PackageFn.PackageFn)
-  : List<(LanguageTools.ProgramTypes.DocPart * String)> =
-  let params =
-    fn.parameters
-    |> Stdlib.List.indexedMap(fun(i, p) ->
-      [ (LanguageTools.ProgramTypes.DocPart.Parameter(i), p.description)
-        (LanguageTools.ProgramTypes.DocPart.ParameterName(i), p.name) ])
-    |> Stdlib.List.flatten
-
-  Stdlib.List.prepend(params, (LanguageTools.ProgramTypes.DocPart.WholeItem, fn.description))
-
-
-let docsOfType(
-  t: LanguageTools.ProgramTypes.PackageType.PackageType)
-  : List<(LanguageTools.ProgramTypes.DocPart * String)> =
-  let nested =
-    match t.declaration.definition with
-    | Record(fields) ->
-      fields
-      |> Stdlib.List.map(fun f ->
-        (LanguageTools.ProgramTypes.DocPart.RecordField(f.name), f.description))
-    | Enum(cases) ->
-      cases
-      |> Stdlib.List.map(fun c ->
-        (LanguageTools.ProgramTypes.DocPart.EnumCase(c.name), c.description))
-    | Alias(_) -> []
-
-  Stdlib.List.prepend(nested, (LanguageTools.ProgramTypes.DocPart.WholeItem, t.description))
-
-
-/// Every doc these authored ops carry, for the item they declare.
-let authoredDocs(
-  ops: List<LanguageTools.ProgramTypes.PackageOp>)
-  : List<(LanguageTools.ProgramTypes.DocPart * String)> =
-  ops
-  |> Stdlib.List.filterMap(fun op ->
-    match op with
-    | AddFn(fn) -> Some(docsOfFn(fn))
-    | AddType(t) -> Some(docsOfType(t))
-    | AddValue(v) -> Some([ (LanguageTools.ProgramTypes.DocPart.WholeItem, v.description) ])
-    | AddTrait(t) ->
-      Some(
-        Stdlib.List.prepend(
-          t.methods
-          |> Stdlib.List.map(fun m ->
-            (LanguageTools.ProgramTypes.DocPart.RecordField(m.name), m.description)),
-          (LanguageTools.ProgramTypes.DocPart.WholeItem, t.description)))
-    | AddTraitImpl(i) -> Some([ (LanguageTools.ProgramTypes.DocPart.WholeItem, i.description) ])
-    | AddTest(test) -> Some([ (LanguageTools.ProgramTypes.DocPart.WholeItem, test.description) ])
-    | _ -> None)
-  |> Stdlib.List.flatten
-
-
-/// What <param location> says NOW at each part: its own words where it has said any, and its
-/// declaration's where it has not.
-let currentDocs(
-  branchId: Uuid,
-  location: LanguageTools.ProgramTypes.PackageLocation,
-  kind: LanguageTools.ProgramTypes.ItemKind,
-  hash: LanguageTools.ProgramTypes.Hash)
-  : List<(LanguageTools.ProgramTypes.DocPart * String)> =
-  let declared =
-    match kind with
-    | Fn ->
-      LanguageTools.PackageManager.Function.get(hash)
-      |> Stdlib.Option.map(fun fn -> docsOfFn(fn))
-      |> Stdlib.Option.withDefault([])
-    | Type ->
-      LanguageTools.PackageManager.Type.get(hash)
-      |> Stdlib.Option.map(fun t -> docsOfType(t))
-      |> Stdlib.Option.withDefault([])
-    | Value ->
-      LanguageTools.PackageManager.Value.get(hash)
-      |> Stdlib.Option.map(fun v ->
-        [ (LanguageTools.ProgramTypes.DocPart.WholeItem, v.description) ])
-      |> Stdlib.Option.withDefault([])
-    | Trait ->
-      LanguageTools.PackageManager.Trait.get(hash)
-      |> Stdlib.Option.map(fun t ->
-        Stdlib.List.prepend(
-          t.methods
-          |> Stdlib.List.map(fun m ->
-            (LanguageTools.ProgramTypes.DocPart.RecordField(m.name), m.description)),
-          (LanguageTools.ProgramTypes.DocPart.WholeItem, t.description)))
-      |> Stdlib.Option.withDefault([])
-    | TraitImpl ->
-      LanguageTools.PackageManager.TraitImpl.get(hash)
-      |> Stdlib.Option.map(fun i ->
-        [ (LanguageTools.ProgramTypes.DocPart.WholeItem, i.description) ])
-      |> Stdlib.Option.withDefault([])
-    | Test ->
-      LanguageTools.PackageManager.Test.get(hash)
-      |> Stdlib.Option.map(fun test ->
-        [ (LanguageTools.ProgramTypes.DocPart.WholeItem, test.description) ])
-      |> Stdlib.Option.withDefault([])
-
-  SCM.Docs.overlay(branchId, location, declared)
-
-
-/// The text <param part> holds in <param docs>, or None when it names nothing there.
-let docAt(
-  docs: List<(LanguageTools.ProgramTypes.DocPart * String)>,
-  part: LanguageTools.ProgramTypes.DocPart)
-  : Option<String> =
-  docs
-  |> Stdlib.List.findFirst(fun pair ->
-    let (p, _) = pair
-    p == part)
-  |> Stdlib.Option.map(fun pair ->
-    let (_, text) = pair
-    text)
-
-
 /// Write an `UpdateDoc` for each changed part and return the parts that were saved.
 /// Return an empty list if nothing changed or the store rejected the update.
 ///
@@ -267,42 +148,12 @@ let updateDocsThatChanged(
   hash: LanguageTools.ProgramTypes.Hash,
   ops: List<LanguageTools.ProgramTypes.PackageOp>)
   : List<LanguageTools.ProgramTypes.DocPart> =
-  let current = currentDocs(branchId, location, kind, hash)
-  let written = authoredDocs(ops)
-  let updates =
-    written
-    |> Stdlib.List.filterMap(fun pair ->
-      let (part, text) = pair
-      match docAt(current, part) with
-      // A part the declaration does not have is not an edit to anything.
-      | None -> None
-      | Some(currentText) ->
-        if currentText == text then
-          None
-        // Silence is not a statement that the existing words are wrong. Clearing a doc is sayable
-        // (the op takes an empty text), just not by omitting one.
-        else if text == "" then
-          None
-        else
-          let previous =
-            if currentText == "" then
-              None
-            else
-              Some(LanguageTools.ProgramTypes.hashOfText(currentText))
-
-          Some(
-            LanguageTools.ProgramTypes.PackageOp.UpdateDoc(location, part, text, previous, None)))
-
+  let updates = SCM.Docs.updatesFor(branchId, location, kind, hash, ops)
   if Stdlib.List.isEmpty(updates) then
     []
   else
     match SCM.PackageOps.add(branchId, updates) with
-    | Ok(_) ->
-      updates
-      |> Stdlib.List.filterMap(fun op ->
-        match op with
-        | UpdateDoc(_, part, _, _, _) -> Some(part)
-        | _ -> None)
+    | Ok(_) -> SCM.Docs.changedParts(updates)
     | Error(_) -> []
 
 

@@ -1,0 +1,863 @@
+/// Read, patch and save the selected binding even when another owner shares its suffix.
+module Darklang.Cli.Tests.ItemPaths
+
+let put(i: Instance.T, path: String, text: String): Stdlib.Test.Result =
+  let (code, out) = Instance.runWithStdin(i, [ "import", "-", path ], text)
+  Instance.exitedWith(code, 0, out)
+
+
+test patchRetainsUntouchedLinesFromTheSelectedOwner =
+  Instance.withInstance(fun i ->
+    let source(n: String) =
+      "let map(): Int64 =\n  let base = " + n + "\n  base + 1"
+
+    let first = put(i, "/Me.List", source("101"))
+    let other = put(i, "/Aaa.Me.List", source("202"))
+    let (code, out) =
+      Instance.runWithStdin(
+        i,
+        [ "edit", "Me.List.map", "--patch", "-" ],
+        "@@\n-  base + 1\n+  base + 2\n")
+
+    let (refused, current) =
+      Instance.runWithStdin(
+        i,
+        [ "edit", "Me.List.map", "--patch", "-" ],
+        "@@\n-  missing\n+  1\n")
+
+    Stdlib.Test.all(
+      [ first
+        other
+        Instance.exitedWith(code, 0, out)
+        Stdlib.Test.equal(
+          Instance.output(i, [ "eval", "Me.List.map()" ]),
+          "103")
+
+        Stdlib.Test.equal(
+          Instance.output(i, [ "eval", "Aaa.Me.List.map()" ]),
+          "203")
+
+        Instance.exitedWith(refused, 1, current)
+        Instance.says(current, "base = 101", current)
+        Instance.doesNotSay(current, "base = 202", current) ]))
+
+
+test qualifiedEditAndHashSelectTheExactBinding = Instance.withInstance(fun i ->
+  let first = put(i, "/Me.List", "let map(): Int64 = 101")
+  let other = put(i, "/Aaa.Me.List", "let map(): Int64 = 202")
+  let hash(name: String) = Instance.output(i, [ "hash", "--long", name ])
+  let sibling = hash("Aaa.Me.List.map")
+  let before = hash("Me.List.map")
+  let completed =
+    Instance.output(
+      i,
+      [ "eval"
+        "Darklang.Cli.Registry.getCompletions(Darklang.Cli.initState(), \"edit Me.List.ma\") |> Stdlib.List.map(fun c -> c.value) |> Stdlib.String.join(\",\")" ])
+
+  let (code, out) =
+    Instance.runWithStdin(
+      i,
+      [ "edit", "Me.List.map", "-" ],
+      "let map(): Int64 = 303")
+
+  let (absolute, msg) =
+    Instance.runWithStdin(
+      i,
+      [ "edit", "/Me/List/map", "--patch", "-" ],
+      "@@\n-  303\n+  404\n")
+
+  Stdlib.Test.all(
+    [ first
+      other
+      Stdlib.Test.equal(completed, "Me.List.map")
+      Stdlib.Test.expect(before != sibling, before)
+      Instance.exitedWith(code, 0, out)
+      Instance.says(out, "Updated Me.List.map", out)
+      Instance.exitedWith(absolute, 0, msg)
+      Stdlib.Test.equal(Instance.output(i, [ "eval", "Me.List.map()" ]), "404")
+
+      Stdlib.Test.equal(
+        Instance.output(i, [ "eval", "Aaa.Me.List.map()" ]),
+        "202")
+
+      Stdlib.Test.equal(hash("Aaa.Me.List.map"), sibling) ]))
+
+
+test missingOwnerChildAndAmbiguousRelativeWritesFail =
+  Instance.withInstance(fun i ->
+    let home = put(i, "/Me.List", "let keep(): Int64 = 111")
+    let nested = put(i, "/Other.Me.List", "let map(): Int64 = 222")
+    let left = put(i, "/One.Read", "let read(): Int64 = 333")
+    let right = put(i, "/Two.Read", "let read(): Int64 = 444")
+    let refused(path: String, name: String) =
+      let (code, out) =
+        Instance.runWithStdin(
+          i,
+          [ "edit", path, "-" ],
+          $"let {name}(): Int64 = 999")
+
+      Instance.exitedWith(code, 1, out)
+
+    Stdlib.Test.all(
+      [ home
+        nested
+        left
+        right
+        refused("Me.List.map", "map")
+        refused("/Me/List/map", "map")
+        refused("Read.read", "read")
+        refused("../One.Read.read", "read")
+        Instance.exitedWith(
+          Stdlib.Tuple2.first(Instance.ran(i, [ "view", "Me.List.map" ])),
+          1,
+          "missing child")
+
+        Stdlib.Test.equal(
+          Instance.output(i, [ "eval", "Other.Me.List.map()" ]),
+          "222")
+
+        Stdlib.Test.equal(
+          Instance.output(i, [ "eval", "One.Read.read()" ]),
+          "333")
+
+        Stdlib.Test.equal(
+          Instance.output(i, [ "eval", "Two.Read.read()" ]),
+          "444") ]))
+
+
+test replacementCannotChangeTheEditTarget = Instance.withInstance(fun i ->
+  let saved = put(i, "/Me", "let first(): Int64 = 11\nlet second(): Int64 = 22")
+  let refused(src: String) =
+    let (code, out) = Instance.runWithStdin(i, [ "edit", "Me.first", "-" ], src)
+    Instance.exitedWith(code, 1, out)
+
+  Stdlib.Test.all(
+    [ saved
+      refused("let second(): Int64 = 33")
+      refused("let first(): Int64 = 44\nlet second(): Int64 = 55")
+      refused("val first = 66")
+      Stdlib.Test.equal(Instance.output(i, [ "eval", "Me.first()" ]), "11")
+      Stdlib.Test.equal(Instance.output(i, [ "eval", "Me.second()" ]), "22") ]))
+
+
+test testLabelsKeepTheirKind = Instance.withInstance(fun i ->
+  let project = put(i, "/Me.List", "test map = Stdlib.Test.equal(11, 11)")
+  let nested = put(i, "/Aaa.Me.List", "let map(): Int64 = 600")
+  let named = put(i, "/Stdlib.List", "test map = Stdlib.Test.equal(22, 22)")
+  let raw(name: String) = Instance.output(i, [ "view", name, "--raw" ])
+  let hits =
+    Instance.output(i, [ "search", "--brief", "--exact", "--test", "List.map" ])
+
+  Stdlib.Test.all(
+    [ project
+      nested
+      named
+      Instance.says(hits, "Me.List.map", hits)
+
+      Instance.says(hits, "Stdlib.List.map", hits)
+
+      Instance.says(
+        Instance.output(i, [ "view", "Me.List.map" ]),
+        "11",
+        "test body")
+
+      Instance.says(raw("Me.List.map"), "test map", "test source")
+
+      Instance.says(raw("Stdlib.List.map"), "22", "project test")
+
+      Instance.says(
+        raw("Darklang.Stdlib.List.map"),
+        "Builtin.listMap",
+        "stdlib")
+
+      Instance.says(raw("Aaa.Me.List.map"), "600", "nested function") ]))
+
+
+test literalSlashSurvivesSearchViewAndEdit = Instance.withInstance(fun i ->
+  let literal = put(i, "/Me", "let `List/map`(): Int64 = 999")
+  let nested = put(i, "/Me.List", "let map(): Int64 = 222")
+  let name = "Me.List/map"
+  let search =
+    Instance.output(i, [ "search", "--brief", "--exact", "--fn", name ])
+
+  let raw(path: String) = Instance.output(i, [ "view", path, "--raw" ])
+  let before = raw(name)
+  let (code, out) =
+    Instance.runWithStdin(
+      i,
+      [ "edit", name, "--patch", "-" ],
+      "@@\n-  999\n+  888\n")
+
+  Stdlib.Test.all(
+    [ literal
+      nested
+      Instance.says(search, name, search)
+      Instance.says(before, "999", before)
+      Instance.exitedWith(code, 0, out)
+      Instance.says(raw(name), "888", "literal name")
+      Instance.says(raw("Me.List.map"), "222", "nested name")
+      Instance.says(raw("/Me/List/map"), "222", "slash path") ]))
+
+
+test rawModulesKeepOneOwner = Instance.withInstance(fun i ->
+  let raw(path: String) = Instance.output(i, [ "view", path, "--raw" ])
+  let first = put(i, "/Me.List", "let map(): Int64 = 101")
+  let other = put(i, "/Aaa.Me.List", "let map(): Int64 = 202")
+  let short = raw("List")
+  let full = raw("Me.List")
+  let bundled = raw("Stdlib.Bool")
+  let second = put(i, "/Other.List", "let map(): Int64 = 303")
+  let (code, msg) = Instance.ran(i, [ "view", "List", "--raw" ])
+  Stdlib.Test.all(
+    [ first
+      other
+      Stdlib.Test.equal(short, full)
+      Stdlib.Test.equal(full, "let map(): Int64 =\n  101")
+      Instance.says(bundled, "let ", bundled)
+      Stdlib.Test.equal(bundled, raw("Darklang.Stdlib.Bool"))
+      second
+      Instance.exitedWith(code, 1, msg)
+      Instance.says(msg, "Ambiguous module", msg) ]))
+
+
+test renameKeepsTheOriginalHashAndCallers = Instance.withInstance(fun i ->
+  let first = put(i, "/Me.List", "let map(): Int64 = 101")
+  let caller = put(i, "/Me", "let read(): Int64 = List.map()")
+  let other = put(i, "/Aaa.Me.List", "let map(): Int64 = 202")
+  let hash(path: String) = Instance.output(i, [ "hash", "--long", path ])
+  let original = hash("Me.List.map")
+  let before = hash("Me.read")
+  let (code, msg) =
+    Instance.ran(i, [ "rename", "Me.List.map", "Me.List.moved" ])
+
+  let (again, err) =
+    Instance.ran(i, [ "rename", "Me.List.map", "Me.List.another" ])
+
+  Stdlib.Test.all(
+    [ first
+      caller
+      other
+      Instance.exitedWith(code, 0, msg)
+      Instance.exitedWith(again, 1, err)
+      Stdlib.Test.equal(hash("Me.List.moved"), original)
+      Stdlib.Test.equal(hash("Me.read"), before)
+      Instance.says(
+        Instance.output(i, [ "view", "Me.read" ]),
+        "moved",
+        "updated caller")
+
+      Stdlib.Test.equal(Instance.output(i, [ "eval", "Me.read()" ]), "101")
+
+      Stdlib.Test.equal(
+        Instance.output(i, [ "eval", "Me.List.moved()" ]),
+        "101")
+
+      Stdlib.Test.equal(
+        Instance.output(i, [ "eval", "Aaa.Me.List.map()" ]),
+        "202") ]))
+
+
+test aMissingChildIsNotAdvertised = Instance.withInstance(fun i ->
+  let home = put(i, "/Me.List", "let keep(): Int64 = 101")
+  let nested = put(i, "/Other.Me.List", "let map(): Int64 = 202")
+  let deeper = put(i, "/Other.Me.List.More", "let deep(): Int64 = 303")
+  let listing = Instance.output(i, [ "view", "Me.List" ])
+  let check(command: String) =
+    let values =
+      Instance.output(
+        i,
+        [ "eval"
+          $"Darklang.Cli.Registry.getCompletions(Darklang.Cli.initState(), \"{command} Me.List.\") |> Stdlib.List.map(fun c -> c.value) |> Stdlib.String.join(\",\")" ])
+
+    Stdlib.Test.equal(values, "Me.List.keep")
+
+  Stdlib.Test.all(
+    [ home
+      nested
+      deeper
+      Instance.says(listing, "keep", listing)
+      Instance.doesNotSay(listing, "map", listing)
+      Instance.doesNotSay(listing, "More", listing)
+      check("view")
+      check("hash")
+      check("edit") ]))
+
+
+test parentStepsKeepTheRequestedOwner = Instance.withInstance(fun i ->
+  let first =
+    put(i, "/Me.List", "let keep(): Int64 = 111\nlet map(): Int64 = 101")
+
+  let other =
+    put(
+      i,
+      "/Aaa.Me.List",
+      "let keep(): Int64 = 222\nlet map(): Int64 = 202\nlet mark(): Int64 = 212")
+
+  let path = "/Me/List/keep/../map"
+  let before = Instance.output(i, [ "view", path, "--raw" ])
+  let hash(name: String) = Instance.output(i, [ "hash", "--long", name ])
+  let original = hash("Me.List.map")
+  let throughParent = hash(path)
+  let parent = Instance.output(i, [ "view", "/Me/List/keep/..", "--raw" ])
+
+  let direct = Instance.output(i, [ "view", "Me.List", "--raw" ])
+
+  let options =
+    Instance.output(
+      i,
+      [ "eval"
+        "Darklang.Cli.Registry.getCompletions(Darklang.Cli.initState(), \"edit /Me/List/keep/../ma\") |> Stdlib.List.map(fun c -> c.value) |> Stdlib.String.join(\",\")" ])
+
+  let (code, out) =
+    Instance.runWithStdin(i, [ "edit", path, "-" ], "let map(): Int64 = 303")
+
+  let (patched, msg) =
+    Instance.runWithStdin(
+      i,
+      [ "edit", "Me/List/keep/../map", "--patch", "-" ],
+      "@@\n-  303\n+  404\n")
+
+  let (bad, err) =
+    Instance.runWithStdin(
+      i,
+      [ "edit", "/Me/List/mark/../map", "-" ],
+      "let map(): Int64 = 999")
+
+  Stdlib.Test.all(
+    [ first
+      other
+      Instance.says(before, "101", before)
+      Stdlib.Test.equal(throughParent, original)
+      Stdlib.Test.equal(parent, direct)
+      Stdlib.Test.equal(options, path)
+      Instance.exitedWith(code, 0, out)
+      Instance.exitedWith(patched, 0, msg)
+      Instance.exitedWith(bad, 1, err)
+      Stdlib.Test.equal(Instance.output(i, [ "eval", "Me.List.map()" ]), "404")
+
+      Stdlib.Test.equal(
+        Instance.output(i, [ "eval", "Aaa.Me.List.map()" ]),
+        "202") ]))
+
+
+test movingTheLastDeclarationCannotRedirectAnEdit =
+  Instance.withInstance(fun i ->
+    let first = put(i, "/Me.List", "let map(): Int64 = 101")
+    let other = put(i, "/Other.Me.List", "let map(): Int64 = 202")
+    let (moved, msg) =
+      Instance.ran(i, [ "rename", "Me.List.map", "New.List.map" ])
+
+    let stale = "Me.List.map"
+    let (edited, out) =
+      Instance.runWithStdin(i, [ "edit", stale, "-" ], "let map(): Int64 = 999")
+
+    let (patched, err) =
+      Instance.runWithStdin(
+        i,
+        [ "edit", "Me/List/map", "--patch", "-" ],
+        "@@\n-  202\n+  888\n")
+
+    let refused(command: String) =
+      let (code, message) = Instance.ran(i, [ command, stale ])
+      Instance.exitedWith(code, 1, message)
+
+    Stdlib.Test.all(
+      [ first
+        other
+        Instance.exitedWith(moved, 0, msg)
+        Instance.exitedWith(edited, 1, out)
+        Instance.exitedWith(patched, 1, err)
+        refused("view")
+        refused("hash")
+        Stdlib.Test.equal(
+          Instance.output(i, [ "eval", "New.List.map()" ]),
+          "101")
+
+        Stdlib.Test.equal(
+          Instance.output(i, [ "eval", "Other.Me.List.map()" ]),
+          "202") ]))
+
+
+test aRootEditNeedsTheStoredOwner = Instance.withInstance(fun i ->
+  let saved = put(i, "/Me.List", "let map(): Int64 = 101")
+  let (edited, out) =
+    Instance.runWithStdin(
+      i,
+      [ "edit", "List.map", "-" ],
+      "let map(): Int64 = 909")
+
+  let (patched, msg) =
+    Instance.runWithStdin(
+      i,
+      [ "edit", "Stdlib.List.map", "--patch", "-" ],
+      "@@\n-  Builtin.listMap(list, fn)\n+  Builtin.listMap(list, fn)\n")
+
+  Stdlib.Test.all(
+    [ saved
+      Instance.exitedWith(edited, 1, out)
+      Instance.exitedWith(patched, 1, msg)
+      Instance.says(out, "Include the owner", out)
+      Instance.doesNotSay(out, "Stdlib.List.map", out)
+      Instance.says(msg, "Darklang.Stdlib.List.map", msg)
+      Stdlib.Test.equal(
+        Instance.output(i, [ "eval", "Me.List.map()" ]),
+        "101") ]))
+
+
+test aMovedLiteralDoesNotBecomeANestedPatch = Instance.withInstance(fun i ->
+  let literal = put(i, "/Me", "let `List/map`(): Int64 = 101")
+  let nested = put(i, "/Me.List", "let map(): Int64 = 202")
+  let (moved, msg) = Instance.ran(i, [ "rename", "Me.List/map", "Me.moved" ])
+  let (patched, err) =
+    Instance.runWithStdin(
+      i,
+      [ "edit", "Me.List/map", "--patch", "-" ],
+      "@@\n-  202\n+  999\n")
+
+  Stdlib.Test.all(
+    [ literal
+      nested
+      Instance.exitedWith(moved, 0, msg)
+      Instance.exitedWith(patched, 1, err)
+      Stdlib.Test.equal(Instance.output(i, [ "eval", "Me.List.map()" ]), "202")
+      Stdlib.Test.equal(Instance.output(i, [ "eval", "Me.moved()" ]), "101") ]))
+
+
+/// Execute a command in the session returned by nav, with a private store.
+let afterNav(i: Instance.T, start: String, expression: String): String =
+  let setup =
+    $"let here = Darklang.Cli.Registry.executeCommand(\"nav\", Darklang.Cli.initState(), [\"{start}\"])\n"
+
+  let home = Instance.home(i)
+  Instance.output(
+    i,
+    [ "eval"
+      "--allow"
+      "package-write"
+      "--allow"
+      $"file read '{home}'"
+      setup + expression ])
+
+
+let editRow(i: Instance.T, start: String, path: String): String =
+  let file = Instance.home(i) + "/replacement.dark"
+  let _ =
+    Stdlib.Cli.File.writeAtomic(file, "type Row = { changed: Int64 }")
+    |> Builtin.unwrap
+
+  afterNav(
+    i,
+    start,
+    $"(Darklang.Cli.Registry.executeCommand(\"edit\", here, [\"{path}\", \"{file}\"])).exitCode")
+
+
+test navAndSiblingEditKeepTheExactOwner = Instance.withInstance(fun i ->
+  let first =
+    put(i, "/Me.List", "type Row = { first: Int64 }\nlet keep(): Int64 = 101")
+
+  let other =
+    put(
+      i,
+      "/Aaa.Me.List",
+      "type Row = { other: Int64 }\nlet keep(): Int64 = 202")
+
+  let result = editRow(i, "/Me.List.keep", "../Row")
+  let raw(name: String) = Instance.output(i, [ "view", name, "--raw" ])
+  Stdlib.Test.all(
+    [ first
+      other
+      Instance.says(result, "Changed to: /Me.List.keep", result)
+      Instance.says(result, "Updated Me.List.Row", result)
+      Instance.says(raw("Me.List.Row"), "changed:", result)
+      Instance.says(raw("Aaa.Me.List.Row"), "other:", result) ]))
+
+
+test viewAndRenameChooseTheSameOwnerAfterNav = Instance.withInstance(fun i ->
+  let first = put(i, "/Me.List", "type Row = { first: Int64 }")
+  let other = put(i, "/Aaa.Me.List", "type Row = { other: Int64 }")
+  let view =
+    afterNav(
+      i,
+      "/Aaa",
+      "(Darklang.Cli.Registry.executeCommand(\"view\", here, [\"Me.List.Row\", \"--raw\"])).exitCode")
+
+  let complete(command: String) =
+    afterNav(
+      i,
+      "/Aaa",
+      $"Darklang.Cli.Registry.getCompletions(here, \"{command} Me.List.R\") |> Stdlib.List.map(fun c -> c.value) |> Stdlib.String.join(\",\")")
+
+  let menu =
+    afterNav(
+      i,
+      "/Me.List",
+      "(Darklang.Cli.Packages.NavInteractive.buildState(here.currentBranchId, here.packageData.currentLocation)).items |> Stdlib.List.map(fun item -> item.name) |> Stdlib.String.join(\",\")")
+
+  let nav = complete("nav")
+  let rename = complete("rename")
+  let result =
+    afterNav(
+      i,
+      "/Aaa",
+      "(Darklang.Cli.Registry.executeCommand(\"rename\", here, [\"Me.List.Row\", \"Me.List.Moved\"])).exitCode")
+
+  let raw(name: String) = Instance.output(i, [ "view", name, "--raw" ])
+  Stdlib.Test.all(
+    [ first
+      other
+      Instance.says(view, "first:", view)
+      Instance.says(menu, "\nRow", menu)
+      Instance.doesNotSay(menu, "Row,Row", menu)
+      Instance.says(nav, "\nMe.List.Row", nav)
+      Instance.doesNotSay(nav, "Row,Me.List.Row", nav)
+      Stdlib.Test.equal(rename, nav)
+      Instance.says(result, "renamed Me.List.Row -> Me.List.Moved", result)
+      Instance.says(raw("Me.List.Moved"), "first:", result)
+      Instance.says(raw("Aaa.Me.List.Row"), "other:", result) ]))
+
+
+test staleFullNameCannotBecomeRelativeAfterNav = Instance.withInstance(fun i ->
+  let first = put(i, "/Me.List", "type Row = { first: Int64 }")
+  let other = put(i, "/Aaa.Me.List", "type Row = { other: Int64 }")
+  let (status, moved) =
+    Instance.ran(i, [ "rename", "Me.List.Row", "New.List.Row" ])
+
+  let refused = editRow(i, "/Aaa", "Me.List.Row")
+  let before = Instance.output(i, [ "view", "Aaa.Me.List.Row", "--raw" ])
+  let missing =
+    afterNav(
+      i,
+      "/Aaa",
+      "(Darklang.Cli.Registry.executeCommand(\"rename\", here, [\"Me.List.Row\", \"Me.List.Moved\"])).exitCode")
+
+  let explicit = editRow(i, "/Aaa", "./Me.List.Row")
+  Stdlib.Test.all(
+    [ first
+      other
+      Instance.exitedWith(status, 0, moved)
+      Instance.says(refused, "1u8", refused)
+
+      Instance.says(before, "other:", before)
+
+      Instance.says(missing, "1u8", missing)
+
+      Instance.says(explicit, "Updated Aaa.Me.List.Row", explicit)
+
+      Instance.says(
+        Instance.output(i, [ "view", "New.List.Row", "--raw" ]),
+        "first:",
+        "moved declaration") ]))
+
+
+test relativeCompletionPreservesTheBase = Instance.withInstance(fun i ->
+  let first = put(i, "/Me.List", "type Row = { first: Int64 }")
+  let other = put(i, "/Aaa.Me.List", "type Row = { other: Int64 }")
+  let choices =
+    afterNav(
+      i,
+      "/Aaa",
+      "Stdlib.List.map([\"edit ./Me/\", \"nav /Me/List/\", \"rename ./Me.List.R\", \"view ./Me/List/\"], fun line -> Darklang.Cli.Registry.getCompletions(here, line) |> Stdlib.List.map(fun c -> c.value) |> Stdlib.String.join(\",\")) |> Stdlib.String.join(\"|\")")
+
+  let result =
+    afterNav(
+      i,
+      "/Aaa",
+      "(Darklang.Cli.Registry.executeCommand(\"rename\", here, [\"./Me.List.Row\", \"./Me.List.Moved\"])).exitCode")
+
+  Stdlib.Test.all(
+    [ first
+      other
+      Instance.says(
+        choices,
+        "./Me/List|/Me/List/Row|./Me.List.Row|./Me/List/Row",
+        choices)
+
+      Instance.says(
+        result,
+        "renamed Aaa.Me.List.Row -> Aaa.Me.List.Moved",
+        result)
+
+      Instance.says(
+        Instance.output(i, [ "view", "Me.List.Row", "--raw" ]),
+        "first:",
+        result)
+
+      Instance.says(
+        Instance.output(i, [ "view", "Aaa.Me.List.Moved", "--raw" ]),
+        "other:",
+        result) ]))
+
+
+test malformedTargetsCannotCollapseOntoAnItem = Instance.withInstance(fun i ->
+  let saved = put(i, "/Me.List", "type Row = { first: Int64 }")
+  let invalid(args: List<String>) =
+    let (code, out) = Instance.ran(i, args)
+    Instance.exitedWith(code, 1, out)
+
+  let dot = editRow(i, "/Me.List.Row", ".")
+  let empty = editRow(i, "/Me.List", "Me..List.Row")
+  Stdlib.Test.all(
+    [ saved
+      Instance.says(dot, "1u8", dot)
+      Instance.says(empty, "1u8", empty)
+      invalid([ "rename", "Me..List.Row", "Me.List.Moved" ])
+      invalid([ "rename", "Me.List.Row", "Me..List.Moved" ])
+      Instance.says(
+        Instance.output(i, [ "view", "Me.List.Row", "--raw" ]),
+        "first:",
+        "original") ]))
+
+
+test revertUsesTheSameAddressAsEdit = Instance.withInstance(fun i ->
+  let first = put(i, "/Me.List", "type Row = { first: Int64 }")
+  let other = put(i, "/Aaa.Me.List", "type Row = { other: Int64 }")
+  let (code, out) = Instance.ran(i, [ "commit", "originals", "-y" ])
+  let hash =
+    CommandSweeps.firstJsonString(
+      Instance.said(i, [ "commits", "1", "--json" ]),
+      "hash")
+
+  let change(name: String, field: String) =
+    let (result, message) =
+      Instance.runWithStdin(
+        i,
+        [ "edit", name, "-" ],
+        "type Row = { " + field + ": Int64 }")
+
+    Instance.exitedWith(result, 0, message)
+
+  let left = change("Me.List.Row", "edited")
+  let right = change("Aaa.Me.List.Row", "unrelated")
+  let result =
+    afterNav(
+      i,
+      "/Aaa",
+      $"(Darklang.Cli.Registry.executeCommand(\"revert\", here, [\"Me.List.Row\", \"{hash}\"])).exitCode")
+
+  let raw(name: String) = Instance.output(i, [ "view", name, "--raw" ])
+  Stdlib.Test.all(
+    [ first
+      other
+      Instance.exitedWith(code, 0, out)
+      left
+      right
+      Instance.says(result, "0u8", result)
+      Instance.says(raw("Me.List.Row"), "first:", result)
+      Instance.says(raw("Aaa.Me.List.Row"), "unrelated:", result) ]))
+
+
+test dottedLiteralAndNestedItemHaveDistinctPaths =
+  Instance.withInstance(fun i ->
+    let nested = put(i, "/Me.List", "let map(): Int64 = 202")
+    let literal = put(i, "/Me", "let `List.map`(): Int64 = 101")
+    let name = "Me.`List.map`"
+    let labels = Instance.output(i, [ "search", "--exact", "Me.List.map" ])
+
+    let json =
+      Instance.output(i, [ "search", "--exact", "Me.List.map", "--json" ])
+
+    let raw(path: String) = Instance.output(i, [ "view", path, "--raw" ])
+    let quoted = Instance.output(i, [ "search", "--exact", name, "--json" ])
+    let before = raw(name)
+    let (code, out) =
+      Instance.runWithStdin(
+        i,
+        [ "edit", name, "--patch", "-" ],
+        "@@\n-  101\n+  303\n")
+
+    let updated = raw(name)
+    let (moved, msg) = Instance.ran(i, [ "rename", name, "Me.saved" ])
+    let (stale, err) =
+      Instance.runWithStdin(
+        i,
+        [ "edit", name, "--patch", "-" ],
+        "@@\n-  202\n+  999\n")
+
+    Stdlib.Test.all(
+      [ nested
+        literal
+        Instance.says(labels, name, labels)
+        Instance.says(labels, "Me.List.map", labels)
+        Instance.says(json, name, json)
+        Instance.says(json, "Me.List.map", json)
+        Instance.says(quoted, "\"name\":\"Me.`List.map`\"", quoted)
+        Instance.doesNotSay(quoted, "Me.List.map", quoted)
+        Instance.says(before, "101", before)
+        Instance.exitedWith(code, 0, out)
+        Instance.says(updated, "303", updated)
+        Instance.exitedWith(moved, 0, msg)
+        Instance.exitedWith(stale, 1, err)
+        Stdlib.Test.equal(
+          Instance.output(i, [ "eval", "(Me.saved(), Me.List.map())" ]),
+          "(303, 202)") ]))
+
+
+/// The editor replaces the binding using a second CLI process before
+/// returning the user's draft. A failed save must leave that draft on disk.
+let editWhileRebound(other: String, replacement: String): Stdlib.Test.Result =
+  Instance.withInstance(fun i ->
+    let setup =
+      put(
+        i,
+        "/Me.List",
+        "let map(): Int64 = 101\nlet other(): Int64 = " + other)
+
+    let home = Instance.home(i)
+    let editor = home + "/editor"
+    let script =
+      Stdlib.String.join(
+        [ "#!/bin/sh"
+          "set -eu"
+          "\"$CLI\" rename Me.List.map Me.List.original"
+          "\"$CLI\" rename Me.List.other Me.List.map"
+          "echo \"$1\" > \"$HOME/path\""
+          "echo " + Stdlib.Cli.Process.shellQuote(replacement) + " > \"$1\"" ],
+        "\n")
+
+    let _ = Stdlib.Cli.File.writeAtomic(editor, script) |> Builtin.unwrap
+    let _ = Stdlib.Cli.Process.run("chmod", [ "+x", editor ]) |> Builtin.unwrap
+    let out =
+      Instance.call(
+        i,
+        { Instance.command([ "edit", "Me.List.map" ]) with
+            tty = true
+            env = [ ("EDITOR", editor), ("CLI", i.cli) ] })
+
+    let path =
+      Stdlib.Cli.File.readText(home + "/path")
+      |> Stdlib.Result.withDefault("")
+      |> Stdlib.String.trim
+
+    let saved =
+      Stdlib.Cli.File.readText(path)
+      |> Stdlib.Result.withDefault("")
+      |> Stdlib.String.trim
+
+    let _ =
+      if saved == replacement then
+        Stdlib.Cli.File.delete(path) |> Stdlib.Result.toOption
+      else
+        None
+
+    Stdlib.Test.all(
+      [ setup
+        Instance.exitedWith(out.exitCode, 1, out.stdout)
+        Instance.says(out.stdout, "Your edit is still at", out.stdout)
+        Stdlib.Test.equal(saved, replacement)
+
+        Stdlib.Test.equal(
+          Instance.output(i, [ "eval", "(Me.List.original(), Me.List.map())" ]),
+          "(101, " + other + ")") ]))
+
+
+test editorCannotOverwriteReusedName =
+  editWhileRebound("202", "let map(): Int64 = 303")
+
+
+test rejectedEditKeepsDraftAfterConcurrentChange =
+  editWhileRebound("202", "let wrong(): Int64 = 303")
+
+
+/// The source comparison alone cannot catch a rename to the same content.
+test editorCannotOverwriteReusedNameWithSameHash =
+  editWhileRebound("101", "let map(): Int64 = 303")
+
+
+test relativePrefixCannotTurnALiteralSlashIntoTraversal =
+  Instance.withInstance(fun i ->
+    let literal = put(i, "/Me", "let `List/map`(): Int64 = 101")
+    let nested = put(i, "/Me.List", "let map(): Int64 = 202")
+    let path = "./Me.List/map"
+    let refused(args: List<String>) =
+      let (code, out) = Instance.ran(i, args)
+      Stdlib.Test.all(
+        [ Instance.exitedWith(code, 1, out)
+          Instance.says(out, "literal slash", out) ])
+
+    let (code, patch) =
+      Instance.runWithStdin(
+        i,
+        [ "edit", path, "--patch", "-" ],
+        "@@\n-  202\n+  303\n")
+
+    let completions =
+      Instance.output(
+        i,
+        [ "eval"
+          "Darklang.Cli.Registry.getCompletions(Darklang.Cli.initState(), \"edit ./Me.List/ma\") |> Stdlib.List.length" ])
+
+    let raw(name: String) = Instance.output(i, [ "view", name, "--raw" ])
+    Stdlib.Test.all(
+      [ literal
+        nested
+        refused([ "view", path ])
+        refused([ "hash", path ])
+        refused([ "nav", path ])
+        refused([ "rename", path, "Me.moved" ])
+        refused([ "rename", "Me.List.map", "./Me.List/moved" ])
+        refused([ "revert", path, "1a2b3c4d" ])
+        Instance.exitedWith(code, 1, patch)
+        Instance.says(patch, "literal slash", patch)
+        Stdlib.Test.equal(completions, "0")
+        Instance.says(raw("Me.List/map"), "101", "literal")
+        Instance.says(raw("./Me/List/map"), "202", "nested") ]))
+
+
+/// Hold one edit open across a successful doc-only edit without relying on
+/// process timing. The second save must reject the stale snapshot as a unit.
+test staleDocsCannotBeRestoredByABodyEdit = Instance.withInstance(fun i ->
+  let saved = put(i, "/Me.List", "/// Old docs\nlet map(): Int64 = 101")
+  let replay =
+    Stdlib.String.join(
+      [ "let state = Darklang.Cli.initState()"
+        "let branch = state.currentBranchId"
+        "let loc = Darklang.LanguageTools.ProgramTypes.parsePackageLocation(\"Me.List.map\")"
+        "let b = Darklang.SCM.PackageOps.liveBindingFor(branch, loc) |> Builtin.unwrap"
+        "let edit = Darklang.SCM.PackageOps.editTarget(branch, b)"
+        "let mode = Darklang.Cli.Packages.ModuleCommand.SaveMode.Edit(edit)"
+        "let save(src: String) = (Darklang.Cli.Packages.ModuleCommand.save(state, \"/Me.List\", src, mode)).exitCode"
+        "let changed = save(\"/// New docs\\nlet map(): Int64 = 101\")"
+        "let stale = save(\"/// Old docs\\nlet map(): Int64 = 303\")"
+        "(changed, stale)" ],
+      "\n")
+
+  let (code, out) =
+    Instance.ran(i, [ "eval", "--allow", "package-write", replay ])
+
+  let raw() = Instance.output(i, [ "view", "Me.List.map", "--raw" ])
+  let after = raw()
+  let (retry, msg) =
+    Instance.runWithStdin(
+      i,
+      [ "edit", "Me.List.map", "-" ],
+      "/// Final docs\nlet map(): Int64 = 404")
+
+  let final = raw()
+  Stdlib.Test.all(
+    [ saved
+      Instance.exitedWith(code, 0, out)
+      Instance.says(out, "changed or moved", out)
+      Instance.says(after, "New docs", after)
+      Instance.says(after, "101", after)
+      Instance.exitedWith(retry, 0, msg)
+      Instance.says(final, "Final docs", final)
+      Instance.says(final, "404", final) ]))
+
+
+test rejectedValueEditKeepsThePreviousDocOverride =
+  Instance.withInstance(fun i ->
+    let original = put(i, "/Me", "/// Initial\nval answer: Int64 = 98103")
+    let edit(source: String) =
+      Instance.runWithStdin(i, [ "edit", "Me.answer", "-" ], source)
+
+    let (updated, msg) = edit("/// Current\nval answer: Int64 = 98103")
+    let raw() = Instance.output(i, [ "view", "Me.answer", "--raw" ])
+    let before = raw()
+    let (code, err) = edit("/// Rejected\nval answer: Int64 = 1 / 0")
+    Stdlib.Test.all(
+      [ original
+        Instance.exitedWith(updated, 0, msg)
+        Instance.says(before, "Current", before)
+        Instance.exitedWith(code, 1, err)
+        Instance.says(err, "Cannot divide by 0", err)
+        Stdlib.Test.equal(raw(), before) ]))

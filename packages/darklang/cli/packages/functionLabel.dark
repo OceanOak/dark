@@ -1,0 +1,297 @@
+/// Read-only names for search results and view. Never passed to the source resolver.
+module Darklang.Cli.Packages.FunctionLabel
+
+let pathOf(loc: LanguageTools.ProgramTypes.PackageLocation): String =
+  ItemPath.storedName(loc)
+
+
+let joinPath(modules: List<String>, name: String): String =
+  Stdlib.String.join(Stdlib.List.append(modules, name), ".")
+
+
+type Binding =
+  { location: LanguageTools.ProgramTypes.PackageLocation
+    kind: LanguageTools.ProgramTypes.ItemKind
+    hash: LanguageTools.ProgramTypes.Hash }
+
+
+type Bindings = Dict<String, List<Binding>>
+
+
+/// Read once per body or result page. A filter or limit must never hide a collision.
+let bindingsFor(
+  branchId: Uuid,
+  locations: List<LanguageTools.ProgramTypes.PackageLocation>)
+  : Bindings =
+  let names =
+    locations
+    |> Stdlib.List.map(fun loc -> loc.name)
+    |> Stdlib.List.unique
+
+  SCM.Bindings.query(SCM.Bindings.BindingFilter.ByBareNames(branchId, names))
+  |> Stdlib.List.filterMap(fun row ->
+    LanguageTools.ProgramTypes.ItemKind.fromString(row.itemType)
+    |> Stdlib.Option.map(fun kind ->
+      Binding
+        { location = SCM.Deps.locationOf(row.owner, row.modules, row.name)
+          kind = kind
+          hash = LanguageTools.ProgramTypes.Hash.Hash(row.hash) }))
+  |> Stdlib.List.groupBy(fun b -> b.location.name)
+  |> Stdlib.Dict.fromList
+
+
+let named(bindings: Bindings, name: String): List<Binding> =
+  Stdlib.Dict.get(bindings, name) |> Stdlib.Option.withDefault([])
+
+
+let matches(loc: LanguageTools.ProgramTypes.PackageLocation, suffix: String): Bool =
+  let path = pathOf(loc)
+  path == suffix || Stdlib.String.endsWith(path, "." + suffix)
+
+
+let shortModules(loc: LanguageTools.ProgramTypes.PackageLocation): Option<List<String>> =
+  match loc.owner, loc.modules with
+  | _ when Stdlib.String.contains(loc.name, ".") -> None
+  | "Darklang", ["Stdlib", first, ...rest] -> Some([ first, ...rest ])
+  | "Darklang", ["Stdlib"] -> Some([ "Stdlib" ])
+  | _ -> None
+
+
+let collides(
+  bindings: Bindings,
+  loc: LanguageTools.ProgramTypes.PackageLocation,
+  modules: List<String>)
+  : Bool =
+  let suffix = joinPath(modules, loc.name)
+  named(bindings, loc.name)
+  |> Stdlib.List.any(fun b -> b.location != loc && matches(b.location, suffix))
+
+
+/// The project side of a collision also needs its owner, even in a caller under that owner.
+let sharesStdlibLabel(bindings: Bindings, loc: LanguageTools.ProgramTypes.PackageLocation): Bool =
+  named(bindings, loc.name)
+  |> Stdlib.List.any(fun b ->
+    match shortModules(b.location) with
+    | Some(modules) when b.kind == LanguageTools.ProgramTypes.ItemKind.Fn && b.location != loc ->
+      matches(loc, joinPath(modules, loc.name))
+    | _ -> false)
+
+
+let display(bindings: Bindings, loc: LanguageTools.ProgramTypes.PackageLocation): String =
+  match shortModules(loc) with
+  | Some(modules) ->
+    let path =
+      if !collides(bindings, loc, modules) then
+        modules
+      else if modules != loc.modules && !collides(bindings, loc, loc.modules) then
+        loc.modules
+      else
+        [ loc.owner, ...loc.modules ]
+
+    joinPath(path, loc.name)
+  | None -> pathOf(loc)
+
+
+let forLocation(branchId: Uuid, loc: LanguageTools.ProgramTypes.PackageLocation): String =
+  display(bindingsFor(branchId, [ loc ]), loc)
+
+
+/// All the actual names behind a suffix, including matches outside the current module.
+let choices(bindings: Bindings, name: String, suffix: String): List<Binding> =
+  named(bindings, name) |> Stdlib.List.filter(fun b -> matches(b.location, suffix))
+
+
+/// Spelling suggestions may already be relative, unlike ranked search results.
+let suggestions(branchId: Uuid, name: String): List<String> =
+  let loc = LanguageTools.ProgramTypes.parsePackageLocation(name)
+  if loc.name == "" then
+    [ name ]
+  else
+    let stdlib =
+      if loc.owner == "Darklang" then
+        loc
+      else if loc.owner == "Stdlib" then
+        LanguageTools.ProgramTypes.parsePackageLocation("Darklang." + name)
+      else
+        LanguageTools.ProgramTypes.parsePackageLocation("Darklang.Stdlib." + name)
+
+    let bindings = bindingsFor(branchId, [ stdlib ])
+    let found = choices(bindings, loc.name, name)
+    if
+      Stdlib.List.any(found, fun b ->
+        b.location == stdlib && b.kind == LanguageTools.ProgramTypes.ItemKind.Fn)
+    then
+      found |> Stdlib.List.map(fun b -> display(bindings, b.location))
+    else
+      [ name ]
+
+
+/// Labels can be dotted or slash-separated. A parent step is navigation, so its
+/// remaining segments must stay relative to the parent, including in completions.
+let labelNames(segments: List<Traversal.PathSegment>): List<String> =
+  if
+    Stdlib.List.contains(segments, Traversal.PathSegment.Up)
+    || Stdlib.List.contains(segments, Traversal.PathSegment.Here)
+  then
+    []
+  else
+    segments
+    |> Stdlib.List.filterMap(fun segment ->
+      match segment with
+      | Into(name) -> Some(name)
+      | _ -> None)
+
+
+let ambiguous(bindings: Bindings, typed: List<String>, name: String): String =
+  let label = joinPath(typed, name)
+  let options =
+    choices(bindings, name, label)
+    |> Stdlib.List.map(fun b -> display(bindings, b.location))
+    |> Stdlib.List.unique
+    |> Stdlib.String.join(", ")
+
+  $"Ambiguous name {label}. Use a qualified name such as {options}."
+
+
+let isFunctionAt(b: Binding, loc: LanguageTools.ProgramTypes.PackageLocation): Bool =
+  b.kind == LanguageTools.ProgramTypes.ItemKind.Fn && b.location == loc
+
+
+/// Resolve search labels before traversal can interpret a full name as a suffix.
+/// Only view accepts these shortcuts. Navigation and other items still use traversal.
+let resolve(branchId: Uuid, start: PackageLocation, path: String): Result<PackageLocation, String> =
+  let segments = ItemPath.parsePath(path)
+  let names = labelNames(segments)
+  let fallback() =
+    match ItemPath.walk(branchId, start, path, segments, ItemPath.Use.Read) with
+    | Error(e)
+      when Stdlib.String.startsWith(e, "Not found")
+           && !Stdlib.String.contains(path, "/")
+           && names != [] ->
+      let hint =
+        Errors.didYouMean(branchId, names)
+        |> Stdlib.List.map(fun n ->
+          let labels = suggestions(branchId, n)
+          if Stdlib.String.startsWith(path, "Stdlib.") && Stdlib.List.length(labels) == 1 then
+            [ n ]
+          else
+            labels)
+        |> Stdlib.List.flatten
+        |> Stdlib.List.unique
+        |> Accepts.nearHint
+
+      if hint == "" then Error(e) else Error(e + "." + hint)
+    | result -> result
+
+  match ItemPath.literal(branchId, path), Stdlib.List.splitLast(names) with
+  | Some(result), _ -> result
+  | None, Some(([first, ...rest], name)) when name != "" ->
+    let typed = [ first, ...rest ]
+    let loc =
+      LanguageTools.ProgramTypes.PackageLocation { owner = first, modules = rest, name = name }
+
+    let bindings = bindingsFor(branchId, [ loc ])
+    let label = joinPath(typed, name)
+    let found = choices(bindings, name, label)
+    let modules = if first == "Stdlib" then typed else [ "Stdlib", ...typed ]
+    let bundled =
+      LanguageTools.ProgramTypes.PackageLocation
+        { owner = "Darklang", modules = modules, name = name }
+
+    match Stdlib.List.findFirst(found, fun b -> b.location == loc) with
+    | Some(b) -> Ok(ItemPath.atKind(loc, b.kind))
+    | None when Stdlib.List.any(found, fun b -> isFunctionAt(b, bundled)) ->
+      if first == "Stdlib" || display(bindings, bundled) == label then
+        Ok(PackageLocation.Function(bundled))
+      else
+        // A single project path can still be ordinary relative navigation.
+        // With multiple alternatives do not let database ordering choose one.
+        match Stdlib.List.filter(found, fun b -> b.location != bundled) with
+        | [project]
+          when start == PackageLocation.Module([])
+               && project.location.modules == typed
+               && !Traversal.isOwner(branchId, first) ->
+          Ok(ItemPath.atKind(project.location, project.kind))
+        | [project]
+          when !Stdlib.String.startsWith(path, "/")
+               && [ project.location.owner, ...project.location.modules ]
+                  == Stdlib.List.concat(Traversal.getCurrentModulePath(start), typed) ->
+          Ok(ItemPath.atKind(project.location, project.kind))
+        | [_] -> fallback()
+        | _ -> Error(ambiguous(bindings, typed, name))
+    | None -> fallback()
+  | _ -> fallback()
+
+
+/// A path offered by traversal may be a relative project name. Replace it and the stdlib
+/// shortcut together so selecting either completion always opens the label search printed.
+let complete(
+  branchId: Uuid,
+  partial: String,
+  paths: List<Completion.CompletionItem>)
+  : List<Completion.CompletionItem> =
+  let segments = ItemPath.parsePath(partial)
+  let names =
+    match ItemPath.literalAddress(partial) with
+    | Some(_) -> []
+    | None -> labelNames(segments)
+
+  let paths = paths |> Stdlib.List.uniqueBy(fun item -> item.value)
+  let dotted(text: String) =
+    let relative =
+      if Stdlib.String.startsWith(text, "/") then
+        Stdlib.String.dropFirst(text, 1)
+      else
+        text
+
+    Stdlib.String.replaceAll(relative, "/", ".")
+
+  match Stdlib.List.splitLast(names) with
+  | Some(([first, ...rest], prefix)) when first != "Darklang" ->
+    let typed = [ first, ...rest ]
+    let modules = if first == "Stdlib" then typed else [ "Stdlib", ...typed ]
+    let (_, _, _, fns, _, _, _) =
+      Query.allDirectDescendantNames(branchId, [ "Darklang", ...modules ])
+
+    let matches =
+      fns
+      |> Stdlib.List.filter(fun n ->
+        Stdlib.String.startsWith(n, prefix)
+        && (Stdlib.String.startsWith(prefix, "__") || !Query.isInternalName(n)))
+      |> Stdlib.List.map(fun n ->
+        LanguageTools.ProgramTypes.PackageLocation
+          { owner = "Darklang", modules = modules, name = n })
+
+    let bindings = bindingsFor(branchId, matches)
+    // The module query can also find a project with this suffix.
+    let matches =
+      matches
+      |> Stdlib.List.filter(fun loc ->
+        named(bindings, loc.name) |> Stdlib.List.any(fun b -> isFunctionAt(b, loc)))
+
+    let candidate(name: String) = joinPath(typed, name)
+    let replaced = matches |> Stdlib.List.map(fun loc -> candidate(loc.name))
+    let remaining =
+      paths |> Stdlib.List.filter(fun p -> !Stdlib.List.contains(replaced, dotted(p.value)))
+
+    let labels =
+      matches
+      |> Stdlib.List.map(fun loc ->
+        let suffix = candidate(loc.name)
+        choices(bindings, loc.name, suffix)
+        |> Stdlib.List.map(fun b ->
+          if b.kind == LanguageTools.ProgramTypes.ItemKind.Fn then
+            let label =
+              if first == "Stdlib" && !collides(bindings, loc, modules) then
+                suffix
+              else
+                display(bindings, b.location)
+
+            Completion.withIcon(EntityType.Function, label)
+          else
+            let path = pathOf(b.location)
+            Completion.simple(path)))
+      |> Stdlib.List.flatten
+
+    Stdlib.List.concat(remaining, labels) |> Stdlib.List.uniqueBy(fun item -> item.value)
+  | _ -> paths

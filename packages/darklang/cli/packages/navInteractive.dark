@@ -113,10 +113,10 @@ let helpRowsAtWidth(mode: Mode, display: Display, width: Int64): List<String> =
 
 
 /// How nav items name what they point at: a listing of one module shows `map`, a search across
-/// the tree shows `Darklang.Stdlib.List.map`.
+/// the tree uses the same function labels as the search command.
 type Names =
   | Short
-  | Full
+  | SearchResults(FunctionLabel.Bindings)
 
 
 /// The leaf kinds of a result set as nav items, in `Glyphs.kindOrder`. <param names> is the only
@@ -129,7 +129,7 @@ let leafNavItems(
   let nameOf(location: LanguageTools.ProgramTypes.PackageLocation): String =
     match names with
     | Short -> location.name
-    | Full -> PrettyPrinter.ProgramTypes.PackageLocation.packageLocation(location)
+    | SearchResults(_) -> FunctionLabel.pathOf(location)
 
   let types =
     results.types
@@ -142,8 +142,13 @@ let leafNavItems(
   let functions =
     results.fns
     |> Stdlib.List.map(fun fn ->
+      let label =
+        match names with
+        | Short -> fn.location.name
+        | SearchResults(bindings) -> FunctionLabel.display(bindings, fn.location)
+
       NavItem
-        { name = nameOf(fn.location)
+        { name = label
           entityType = EntityType.Function
           location = PackageLocation.Function(fn.location) })
 
@@ -198,12 +203,29 @@ let buildNavItemsFromResults(
   Stdlib.List.flatten([ submodules, leafNavItems(results, Names.Short) ])
 
 
+/// The search query also returns hits below an omitted owner. Selecting
+/// a row sets the base for edits, so list only the current module's children.
+let atModule(branchId: Uuid, path: List<String>): LanguageTools.ProgramTypes.Search.SearchResults =
+  let results = Query.withoutInternal(Query.allDirectDescendants(branchId, path))
+  let depth = Stdlib.List.length(path)
+  let here(loc: LanguageTools.ProgramTypes.PackageLocation) = [ loc.owner, ...loc.modules ] == path
+  { results with
+      submodules =
+        results.submodules |> Stdlib.List.filter(fun p -> Stdlib.List.take(p, depth) == path)
+      types = results.types |> Stdlib.List.filter(fun item -> here(item.location))
+      fns = results.fns |> Stdlib.List.filter(fun item -> here(item.location))
+      values = results.values |> Stdlib.List.filter(fun item -> here(item.location))
+      traits = results.traits |> Stdlib.List.filter(fun item -> here(item.location))
+      impls = results.impls |> Stdlib.List.filter(fun item -> here(item.location))
+      tests = results.tests |> Stdlib.List.filter(fun item -> here(item.location)) }
+
+
 // Create interactive navigation state for a location
 let buildState(branchId: Uuid, location: PackageLocation): State =
   let modulePath = modulePathOf(location)
 
   // Get all entities in this location
-  let results = Query.withoutInternal(Query.allDirectDescendants(branchId, modulePath))
+  let results = atModule(branchId, modulePath)
   let allItems = buildNavItemsFromResults(results, modulePath)
   State
     { items = allItems
@@ -225,7 +247,7 @@ let loadFocusRows(branchId: Uuid, location: PackageLocation): List<String> =
   let maxTotalLines = 12
   match location with
   | Module(path) ->
-    let results = Query.withoutInternal(Query.allDirectDescendants(branchId, path))
+    let results = atModule(branchId, path)
     let locationStr = formatLocation(location)
     let currentPathLength = Stdlib.List.length(path)
     let directSubmodules = Query.getDirectSubmodules(results, currentPathLength)
@@ -659,7 +681,14 @@ let performSearch(navState: State): State =
     // No tests, as `dark search` leaves them out by default; this mode has no
     // flag to ask for them, and browsing a module still lists its tests.
     let withoutTests = { results with tests = [] }
-    let searchItems = Stdlib.List.flatten([ moduleItems, leafNavItems(withoutTests, Names.Full) ])
+    let bindings =
+      FunctionLabel.bindingsFor(
+        navState.branchId,
+        results.fns |> Stdlib.List.map(fun f -> f.location))
+
+    let searchItems =
+      Stdlib.List.concat(moduleItems, leafNavItems(withoutTests, Names.SearchResults(bindings)))
+
     { navState with items = searchItems, selectedIndex = 0, scrollOffset = 0 } |> refreshFocusRows
 
 

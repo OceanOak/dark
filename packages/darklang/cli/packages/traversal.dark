@@ -239,8 +239,20 @@ let searchModulesByPrefix(branchId: Uuid, prefixText: String): List<String> =
   |> Stdlib.List.map(fun path -> Stdlib.String.join(path, "."))
 
 
+/// The seven sections of a names-only listing, in Query.allDirectDescendantNames order.
+type ChildNames =
+  (List<String> *
+   List<String> *
+   List<String> *
+   List<String> *
+   List<String> *
+   List<String> *
+   List<String>)
+
+
 // Get all available items at a location for completion
 let getAvailableItems(
+  namesAt: (Uuid, List<String>) -> ChildNames,
   branchId: Uuid,
   location: PackageLocation,
   prefixText: String)
@@ -249,7 +261,7 @@ let getAvailableItems(
   // Names only: completion shows a name and an icon, and materializing each item's full definition to
   // read `.location.name` was the single worst hitch while typing (115 ms at the store root).
   let (submoduleNames, typeNames, valueNames, fnNames, traitNames, implNames, testNames) =
-    Query.allDirectDescendantNames(branchId, currentPath)
+    namesAt(branchId, currentPath)
 
   let moduleItems =
     submoduleNames |> Stdlib.List.map(fun name -> Completion.withIcon(EntityType.Module, name))
@@ -321,14 +333,15 @@ let completePartialPath(
   match Stdlib.List.reverse(segments) with
   | [] ->
     // Empty path - get completions from current location
-    getAvailableItems(branchId, start, "")
+    getAvailableItems(Query.allDirectDescendantNames, branchId, start, "")
   | [Into(fuzzyPart), ...exactSegmentsReversed] ->
     // Navigate to exact path, then fuzzy search
     let exactSegments = Stdlib.List.reverse(exactSegmentsReversed)
     match applyPathFrom(branchId, start, exactSegments) with
     | Error(_) -> []
     | Ok(contextLocation) ->
-      let completionItems = getAvailableItems(branchId, contextLocation, fuzzyPart)
+      let completionItems =
+        getAvailableItems(Query.allDirectDescendantNames, branchId, contextLocation, fuzzyPart)
 
       // Build prefix for the completions, preserving the separator style
       let prefix =

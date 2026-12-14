@@ -1,0 +1,460 @@
+/// Resolve stored declarations without introducing search's display shortcuts.
+module Darklang.Cli.Packages.ItemPath
+
+let atKind(
+  loc: LanguageTools.ProgramTypes.PackageLocation,
+  kind: LanguageTools.ProgramTypes.ItemKind)
+  : PackageLocation =
+  match kind with
+  | Fn -> PackageLocation.Function(loc)
+  | Value -> PackageLocation.Value(loc)
+  | Test -> PackageLocation.Test(loc)
+  | Type -> PackageLocation.Type(loc)
+  | Trait -> PackageLocation.Trait(loc)
+  | TraitImpl -> PackageLocation.Impl(loc)
+
+
+let exact(
+  branchId: Uuid,
+  loc: LanguageTools.ProgramTypes.PackageLocation)
+  : Option<PackageLocation> =
+  SCM.PackageOps.liveBindingFor(branchId, loc)
+  |> Stdlib.Option.map(fun binding -> atKind(loc, SCM.Deps.kindOf(binding.itemType)))
+
+
+/// A dot inside a declaration name is data. Keep the final component
+/// quoted so a CLI path round-trips even beside a nested declaration.
+let leaf(name: String): String =
+  if Stdlib.String.contains(name, ".") then "`" + name + "`" else name
+
+
+let storedName(loc: LanguageTools.ProgramTypes.PackageLocation): String =
+  PrettyPrinter.ProgramTypes.PackageLocation.packageLocation({ loc with name = leaf(loc.name) })
+
+
+/// Search prints slashes in backtick names verbatim. A slash in the last
+/// component of a dotted name stays literal even if that declaration moves.
+/// The nested declaration has its own names, Me.List.map and /Me/List/map.
+let literalLocation(path: String): Option<LanguageTools.ProgramTypes.PackageLocation> =
+  if Stdlib.String.contains(path, ".`") && Stdlib.String.endsWith(path, "`") then
+    match Stdlib.String.splitFirst(path, ".`") with
+    | Some((parent, quoted)) when Stdlib.String.length(quoted) > 1 ->
+      let name = Stdlib.String.dropLast(quoted, 1)
+      let modules =
+        if Stdlib.String.startsWith(parent, "/") then
+          Stdlib.String.dropFirst(parent, 1)
+        else
+          parent
+
+      if
+        Stdlib.String.contains(modules, "/") || Stdlib.String.contains(name, "`") || modules == ""
+      then
+        None
+      else
+        Location.fromParts(Stdlib.List.append(Stdlib.String.split(modules, "."), name))
+        |> Stdlib.Result.toOption
+    | _ -> None
+  else if !Stdlib.String.contains(path, "/") || !Stdlib.String.contains(path, ".") then
+    None
+  else
+    let dotted =
+      if Stdlib.String.startsWith(path, "/") then
+        Stdlib.String.dropFirst(path, 1)
+      else
+        path
+
+    match Stdlib.String.splitLast(dotted, ".") with
+    | Some((parent, name))
+      when parent != ""
+           && !Stdlib.String.contains(parent, "/")
+           && !Stdlib.String.endsWith(parent, ".")
+           && Stdlib.String.contains(name, "/") ->
+      Some(LanguageTools.ProgramTypes.parsePackageLocation(dotted))
+    | _ -> None
+
+
+/// A slash after a dotted name belongs to the leaf. If a relative prefix
+/// prevents reading that literal, never reinterpret it as a nested path.
+let literalAddress(
+  path: String)
+  : Option<Result<LanguageTools.ProgramTypes.PackageLocation, String>> =
+  match literalLocation(path) with
+  | Some(loc) -> Some(Ok(loc))
+  | None ->
+    let mixed =
+      Stdlib.String.split(path, "/")
+      |> Stdlib.List.dropLast
+      |> Stdlib.List.any(fun step ->
+        step != "." && step != ".." && Stdlib.String.contains(step, "."))
+
+    if mixed then
+      Some(
+        Error(
+          "Use separate path segments such as ./Me/List/map, or the exact name from search for a literal slash."))
+    else
+      None
+
+
+let literal(branchId: Uuid, path: String): Option<Result<PackageLocation, String>> =
+  literalAddress(path)
+  |> Stdlib.Option.map(fun address ->
+    address
+    |> Stdlib.Result.andThen(fun loc ->
+      match exact(branchId, loc) with
+      | Some(item) -> Ok(item)
+      | None -> Error($"Not found: {path}")))
+
+
+/// The module query also finds paths under an omitted owner. Keep only
+/// submodules with the entire requested prefix.
+let submodulesAt(branchId: Uuid, path: List<String>): List<String> =
+  let query =
+    LanguageTools.ProgramTypes.Search.SearchQuery
+      { currentModule = path
+        text = ""
+        searchDepth = LanguageTools.ProgramTypes.Search.SearchDepth.OnlyDirectDescendants
+        entityTypes = [ LanguageTools.ProgramTypes.Search.EntityType.Module ]
+        exactMatch = false }
+
+  let results = LanguageTools.PackageManager.Search.search(branchId, query)
+  let depth = Stdlib.List.length(path)
+  let paths = results.submodules |> Stdlib.List.filter(fun p -> Stdlib.List.take(p, depth) == path)
+  Query.getDirectSubmodules({ results with submodules = paths }, depth)
+
+
+/// A parent step may follow a declaration as well as a module. Check the
+/// actual child before stepping out of it. A suffix search can change owners.
+let exists(branchId: Uuid, path: List<String>): Bool =
+  match Stdlib.List.splitLast(path) with
+  | None -> false
+  | Some(([], owner)) ->
+    let (owners, _, _, _, _, _, _) = Query.allDirectDescendantNames(branchId, [])
+    Stdlib.List.contains(owners, owner)
+  | Some(([owner, ...modules], name)) ->
+    let loc =
+      LanguageTools.ProgramTypes.PackageLocation { owner = owner, modules = modules, name = name }
+
+    Stdlib.Option.isSome(exact(branchId, loc))
+    || Stdlib.List.contains(submodulesAt(branchId, [ owner, ...modules ]), name)
+
+
+/// An owner can disappear when its last item moves. Never use the live set
+/// of owners to decide whether a stored path is relative. A bare name is
+/// local, a multi-part name is rooted, and ./ or ../ makes it relative.
+let anchor(path: String, segments: List<Traversal.PathSegment>): List<Traversal.PathSegment> =
+  if path == "." then
+    [ Traversal.PathSegment.Here ]
+  else if Stdlib.String.startsWith(path, "./") then
+    [ Traversal.PathSegment.Here, ...segments ]
+  else
+    match segments with
+    | [Into(_), Into(_), ...] -> [ Traversal.PathSegment.Root, ...segments ]
+    | _ -> segments
+
+
+let parsePath(path: String): List<Traversal.PathSegment> =
+  anchor(path, Traversal.parsePath(path))
+
+
+/// Unlike a read, a write must end in an explicit declaration name. Don't
+/// let traversal silently remove empty components from a mistyped target.
+let validTarget(path: String): Bool =
+  let relative =
+    if Stdlib.String.startsWith(path, "/") then
+      Stdlib.String.dropFirst(path, 1)
+    else
+      path
+
+  let steps = Stdlib.String.split(relative, "/")
+  match Stdlib.List.last(steps) with
+  | _ when Stdlib.String.contains(path, "`") -> false
+  | None -> false
+  | Some(".") -> false
+  | Some("..") -> false
+  | _ ->
+    Stdlib.List.all(steps, fun step ->
+      step == ".."
+      || step == "."
+      || step != "" && !Stdlib.List.contains(Stdlib.String.split(step, "."), ""))
+
+
+/// Resolve the address before looking up its final name. Every descent keeps
+/// its spelling, even when an unrelated declaration shares the entire suffix.
+let parts(
+  branchId: Uuid,
+  start: PackageLocation,
+  segments: List<Traversal.PathSegment>)
+  : Result<List<String>, String> =
+  segments
+  |> Stdlib.List.fold(Ok(start), fun(result, segment) ->
+    match result, segment with
+    | Error(e), _ -> Error(e)
+    | Ok(loc), Into(name) ->
+      let path = Traversal.getCurrentModulePath(loc)
+      Ok(PackageLocation.Module(Stdlib.List.append(path, name)))
+    | Ok(Module([first, ...rest])), Up when !exists(branchId, [ first, ...rest ]) ->
+      let missing = Stdlib.String.join([ first, ...rest ], ".")
+      Error($"Not found: {missing}")
+    | Ok(loc), _ -> Traversal.applySegment(branchId, loc, segment))
+  |> Stdlib.Result.map(Traversal.getCurrentModulePath)
+
+
+/// Resolve a binding address for rename or revert. A destination need not exist.
+let address(
+  branchId: Uuid,
+  start: PackageLocation,
+  path: String)
+  : Result<LanguageTools.ProgramTypes.PackageLocation, String> =
+  match literalAddress(path) with
+  | Some(Error(e)) -> Error(e)
+  | Some(Ok(loc)) -> Location.fromParts(Stdlib.List.append([ loc.owner, ...loc.modules ], loc.name))
+  | None when !validTarget(path) -> Error("Expected a declaration name.")
+  | None -> parts(branchId, start, parsePath(path)) |> Stdlib.Result.andThen(Location.fromParts)
+
+
+type Use =
+  | Read
+  | Navigate
+  | Edit
+
+
+/// A missing owner never turns the path into a search for another owner's
+/// declaration. Only reads can expand the traditional Stdlib prefix.
+let walk(
+  branchId: Uuid,
+  start: PackageLocation,
+  path: String,
+  segments: List<Traversal.PathSegment>,
+  use: Use)
+  : Result<PackageLocation, String> =
+  match parts(branchId, start, segments) with
+  | Error(e) -> Error(e)
+  | Ok(_) when segments == [ Traversal.PathSegment.Here ] -> Ok(start)
+  | Ok(names) when Stdlib.List.last(segments) == Some(Traversal.PathSegment.Up) ->
+    Ok(PackageLocation.Module(names))
+  | Ok(names) ->
+    let missing() =
+      // Navigation becomes the base for subsequent writes. Accept a module
+      // only at its full path and record the actual owner of a Stdlib alias.
+      if use == Use.Navigate && (names == [] || exists(branchId, names)) then
+        Ok(PackageLocation.Module(names))
+      else if
+        use == Use.Navigate
+        && Stdlib.List.head(names) == Some("Stdlib")
+        && exists(branchId, [ "Darklang", ...names ])
+      then
+        Ok(PackageLocation.Module([ "Darklang", ...names ]))
+      // Replaying a parent step through ordinary navigation could change
+      // owners. Only the module at the normalized address is eligible.
+      else if Stdlib.List.contains(segments, Traversal.PathSegment.Up) then
+        if exists(branchId, names) then
+          Ok(PackageLocation.Module(names))
+        else
+          Error($"Not found: {path}")
+      else
+        // Preserve module diagnostics and the first missing segment in errors.
+        match Traversal.applyPath(branchId, start, segments) with
+        | Ok(Module(modules)) when use != Use.Navigate -> Ok(PackageLocation.Module(modules))
+        | Ok(_) -> Error($"Not found: {path}")
+        | Error(e) -> Error(e)
+
+    match Stdlib.List.splitLast(names) with
+    | Some(([owner, ...modules], name)) when name != "" ->
+      let loc =
+        LanguageTools.ProgramTypes.PackageLocation { owner = owner, modules = modules, name = name }
+
+      match exact(branchId, loc) with
+      | Some(item) -> Ok(item)
+      | None when owner == "Stdlib" ->
+        let bundled = { loc with owner = "Darklang", modules = [ "Stdlib", ...modules ] }
+        match exact(branchId, bundled) with
+        | Some(item) when use != Use.Edit -> Ok(item)
+        | Some(_) ->
+          let fullName = PrettyPrinter.ProgramTypes.PackageLocation.packageLocation(bundled)
+          Error($"Use the stored name {fullName} for the bundled item.")
+        | None -> missing()
+      | None -> missing()
+    | _ -> missing()
+
+
+let resolve(
+  branchId: Uuid,
+  start: PackageLocation,
+  path: String,
+  use: Use)
+  : Result<PackageLocation, String> =
+  match literal(branchId, path) with
+  | Some(result) -> result
+  | None when use == Use.Edit && !validTarget(path) -> Error("Expected a declaration name.")
+  | None ->
+    match walk(branchId, start, path, parsePath(path), use) with
+    | Error(e)
+      when Stdlib.String.startsWith(e, "Not found:") && !Stdlib.String.contains(path, "/") ->
+      let names = Stdlib.String.split(path, ".")
+      match use, start, names with
+      | Edit, Module([]), [first, ...] when !Traversal.isOwner(branchId, first) ->
+        Error(
+          e
+          + ". Include the owner in the edit path. Use `dark search --json` to find the full name.")
+      | _ ->
+        let hint = Accepts.nearHint(Errors.didYouMean(branchId, names))
+        if hint == "" then Error(e) else Error(e + "." + hint)
+    | result -> result
+
+
+/// A module path from navigation can omit the owner. Pick it once for the
+/// entire export, so names from different owners never get mixed in one file.
+let modulePath(branchId: Uuid, path: List<String>): Result<List<String>, String> =
+  match path with
+  | [] -> Ok(path)
+  | [first, ...] when first != "Stdlib" && Traversal.isOwner(branchId, first) -> Ok(path)
+  | [first, ...] ->
+    let query =
+      LanguageTools.ProgramTypes.Search.SearchQuery
+        { currentModule = []
+          text = first
+          searchDepth = LanguageTools.ProgramTypes.Search.SearchDepth.AllDescendants
+          entityTypes = [ LanguageTools.ProgramTypes.Search.EntityType.Module ]
+          exactMatch = false }
+
+    let paths = (LanguageTools.PackageManager.Search.search(branchId, query)).submodules
+    let depth = Stdlib.List.length(path)
+    let owners =
+      paths
+      |> Stdlib.List.filterMap(fun candidate ->
+        match candidate with
+        | [owner, ...rest] when Stdlib.List.take(rest, depth) == path -> Some(owner)
+        | _ -> None)
+      |> Stdlib.List.unique
+
+    if Stdlib.List.any(paths, fun p -> Stdlib.List.take(p, depth) == path) then
+      Ok(path)
+    else if first == "Stdlib" && Stdlib.List.contains(owners, "Darklang") then
+      Ok([ "Darklang", ...path ])
+    else
+      match owners with
+      | [owner] -> Ok([ owner, ...path ])
+      | [] -> Ok(path)
+      | _ ->
+        let name = Stdlib.String.join(path, ".")
+        Error($"Ambiguous module {name}. Include the owner in the path.")
+
+
+/// A navigation listing can include both Owner.M and Other.Owner.M. Once an
+/// owner is known, check every leaf in one lookup before offering it as a path.
+let children(branchId: Uuid, path: List<String>): Traversal.ChildNames =
+  match path with
+  | [] -> Query.allDirectDescendantNames(branchId, path)
+  | [first, ...] when !Traversal.isOwner(branchId, first) ->
+    Query.allDirectDescendantNames(branchId, path)
+  | [first, ...rest] ->
+    let (owner, parts) =
+      match modulePath(branchId, path) with
+      | Ok([owner, ...modules]) -> (owner, modules)
+      | _ -> (first, rest)
+
+    let qualified = [ owner, ...parts ]
+    let (subs, types, vals, fns, traits, impls, tests) =
+      Query.allDirectDescendantNames(branchId, qualified)
+
+    let modules = Stdlib.String.join(parts, ".")
+    let keys =
+      Stdlib.List.flatten([ types, vals, fns, traits, impls, tests ])
+      |> Stdlib.List.unique
+      |> Stdlib.List.map(fun name -> (owner, modules, name))
+
+    let bindings =
+      SCM.Bindings.query(SCM.Bindings.BindingFilter.At(branchId, keys))
+      |> Stdlib.List.map(fun b -> (b.name, SCM.Deps.kindOf(b.itemType)))
+      |> Stdlib.Dict.fromEntries
+
+    let keep(names: List<String>, kind: LanguageTools.ProgramTypes.ItemKind) =
+      names
+      |> Stdlib.List.filter(fun name -> Stdlib.Dict.get(bindings, name) == Some(kind))
+      |> Stdlib.List.unique
+
+    let children = if subs == [] then [] else submodulesAt(branchId, qualified)
+    (
+      children,
+      keep(types, LanguageTools.ProgramTypes.ItemKind.Type),
+      keep(vals, LanguageTools.ProgramTypes.ItemKind.Value),
+      keep(fns, LanguageTools.ProgramTypes.ItemKind.Fn),
+      keep(traits, LanguageTools.ProgramTypes.ItemKind.Trait),
+      keep(impls, LanguageTools.ProgramTypes.ItemKind.TraitImpl),
+      keep(tests, LanguageTools.ProgramTypes.ItemKind.Test))
+
+
+/// Complete the same parent path as lookup. A suggested root-level project
+/// path includes the owner even when the user has omitted it while typing.
+let complete(
+  branchId: Uuid,
+  start: PackageLocation,
+  partial: String,
+  use: Use)
+  : List<Completion.CompletionItem> =
+  let at(path: List<String>, prefix: String, fuzzy: String) =
+    Traversal.getAvailableItems(children, branchId, PackageLocation.Module(path), fuzzy)
+    |> Stdlib.List.uniqueBy(fun item -> item.value)
+    |> Stdlib.List.map(fun item ->
+      let value =
+        if Stdlib.String.contains(item.value, "/") || Stdlib.String.contains(item.value, ".") then
+          Stdlib.String.join(Stdlib.List.append(path, leaf(item.value)), ".")
+        else
+          prefix + item.value
+
+      { item with value = value })
+
+  // A trailing slash starts a new component just like a trailing dot.
+  // Anchor the entire path before separating the unfinished component.
+  let segments =
+    if Stdlib.String.endsWith(partial, "/") then
+      anchor(
+        partial,
+        Stdlib.List.append(Traversal.parsePath(partial), Traversal.PathSegment.Into("")))
+    else
+      parsePath(partial)
+
+  let literalPath =
+    if Stdlib.String.contains(partial, ".`") && !Stdlib.String.endsWith(partial, "`") then
+      partial + "`"
+    else
+      partial
+
+  match literalAddress(literalPath), Stdlib.List.splitLast(segments) with
+  | Some(Error(_)), _ -> []
+  | Some(Ok(loc)), _ ->
+    at(
+      [ loc.owner, ...loc.modules ],
+      Stdlib.String.join([ loc.owner, ...loc.modules ], ".") + ".",
+      loc.name)
+  | None, None -> at(Traversal.getCurrentModulePath(start), "", "")
+  | None, Some((segments, Into(fuzzy))) ->
+    match parts(branchId, start, segments) with
+    | Error(_) -> []
+    | Ok(path) ->
+      let prefix = Stdlib.String.dropLast(partial, Stdlib.String.length(fuzzy))
+      match path with
+      | ["Stdlib", ...] when use == Use.Edit ->
+        match modulePath(branchId, path) with
+        | Ok(qualified) -> at(qualified, Stdlib.String.join(qualified, ".") + ".", fuzzy)
+        | Error(_) -> []
+      | [first, ...] when !Traversal.isOwner(branchId, first) ->
+        match segments, modulePath(branchId, path) with
+        | [Root, Into(_), ...], Ok([owner, ...rest])
+          when rest == path && !Stdlib.String.startsWith(partial, "/") ->
+          let full = [ owner, ...rest ]
+          at(full, Stdlib.String.join(full, ".") + ".", fuzzy)
+        | _ -> []
+      | _ -> at(path, prefix, fuzzy)
+  | _ -> []
+
+
+/// Completion for commands that change a stored declaration.
+let completeTarget(state: AppState, args: List<String>): List<Completion.CompletionItem> =
+  let at(path: String) =
+    complete(state.currentBranchId, state.packageData.currentLocation, path, Use.Edit)
+
+  match args with
+  | [] -> at("")
+  | [path] -> at(path)
+  | _ -> []

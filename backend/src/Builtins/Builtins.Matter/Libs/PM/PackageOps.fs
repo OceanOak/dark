@@ -72,19 +72,20 @@ let private failureText (failures : List<LibDB.Seed.ValueEvaluationError>) : str
 
 
 /// Author <param ops> onto <param branchId>, uncommitted: THE authoring path, behind `scmAddOps` and
-/// behind every SCM action that authors an op of its own (settling a conflict). Ok is how many ops were
-/// newly stored (an op the branch already holds counts 0); Error is why nothing, or not everything,
-/// landed.
+/// behind every SCM action that authors an op of its own (settling a conflict).
+/// On an evaluation failure the caller decides what to take back. A module
+/// can keep good declarations while a single edit has to restore the item.
 ///
 /// Stabilize, store and fold through the guarded path, then -- on main -- re-resolve the draft around
 /// what landed, and evaluate new values.
-let private authorOpsWith
-  (insert : PT.BranchId -> List<PT.PackageOp> -> Result<int64, string>)
+let private authorWithRollback
+  (insert : PT.BranchId -> List<PT.PackageOp> -> Result<'a, string>)
+  (onEvaluationFailure : 'a -> string -> string)
   (exeState : ExecutionState)
   (pm : PT.PackageManager)
   (branchId : PT.BranchId)
   (ops : List<PT.PackageOp>)
-  : Result<int64, string> =
+  : Result<'a, string> =
   // New edits sort after everything already stored, commits included, whatever this process's
   // clock last saw.
   LibDB.Queries.ensureAuthoringClockIsCurrent ()
@@ -115,7 +116,7 @@ let private authorOpsWith
     // reserved bundled names and placeholder hashes are rejected here.
     match insert branchId stabilizedOps with
     | Error reason -> Error reason
-    | Ok insertedCount ->
+    | Ok inserted ->
       // Refresh main's draft: re-resolve names and recompute SCC-aware hashes now that new items
       // exist. This is the forward-ref case: an earlier draft item that references THIS one.
       if branchId.IsMain then
@@ -132,8 +133,24 @@ let private authorOpsWith
         LibDB.Seed.evaluateAllValues exeState.builtins LibDB.PackageManager.rt
 
       match ownEvaluationFailures ops evaluated with
-      | [] -> Ok insertedCount
-      | failures -> Error(failureText failures)
+      | [] -> Ok inserted
+      | failures -> Error(onEvaluationFailure inserted (failureText failures))
+
+
+let private authorOpsWith insert = authorWithRollback insert (fun _ reason -> reason)
+
+
+/// A single edit can carry both a value and new doc overrides. Only take
+/// back the ops actually inserted by this edit, including any restatements.
+let private rollbackEdit
+  (branch : PT.BranchId)
+  (inserted : List<PT.PackageOp>)
+  (reason : string)
+  : string =
+  let ids = List.map (LibDB.Inserts.computeOpHash >> string) inserted
+  match LibDB.ScmActions.discard branch (LibDB.ScmActions.Ops ids) with
+  | Ok count when count = ids.Length -> reason
+  | _ -> $"{reason} The draft changed or could not be restored. Check `dark status`."
 
 
 let authorOps = authorOpsWith LibDB.Inserts.insertUntrustedOps
@@ -266,6 +283,67 @@ let fns (pm : PT.PackageManager) : List<BuiltInFn> =
 
 
     addOpsFn LibDB.Inserts.insertUntrustedOps pm
+
+    { name = fn "scmAddEditOps" 0
+      typeParams = []
+      parameters =
+        [ Param.make "branchId" TUuid ""
+          Param.make
+            "location"
+            (TCustomType(NR.ok (PT2DT.PackageLocation.typeName ()), []))
+            ""
+          Param.make
+            "original"
+            (TCustomType(NR.ok (PT2DT.Reference.typeName ()), []))
+            ""
+          Param.make "originTs" TString ""
+          Param.make
+            "docs"
+            (TList(
+              TTuple(TCustomType(NR.ok (PT2DT.DocPart.typeName ()), []), TString, [])
+            ))
+            "The location's doc overrides when the edit started"
+          Param.make "ops" (TList(TCustomType(NR.ok (packageOpTypeName ()), []))) "" ]
+      returnType = TypeReference.result TInt64 TString
+      description = "Store an edit only if the binding and its docs are unchanged."
+      fn =
+        (function
+        | state,
+          _,
+          _,
+          [| DUuid branchId
+             loc
+             original
+             DString stamp
+             DList(_, Items docs)
+             DList(_, Items ops) |] ->
+          let error message = Dval.resultError KTInt64 KTString (Dval.string message)
+          try
+            let expected : LibDB.Inserts.EditTarget =
+              { location = PT2DT.PackageLocation.fromDT loc
+                original = PT2DT.Reference.fromDT original
+                stamp = stamp
+                docs =
+                  docs
+                  |> List.map (function
+                    | DTuple(part, DString text, []) ->
+                      PT2DT.DocPart.fromDT part, text
+                    | _ -> incorrectArgs ()) }
+            let insert = LibDB.Inserts.insertEditOps expected
+            let ops = List.choose PT2DT.PackageOp.fromDT ops
+            let branch = PT.BranchId.Id branchId
+            match
+              authorWithRollback insert (rollbackEdit branch) state pm branch ops
+            with
+            | Ok inserted ->
+              Dval.resultOk KTInt64 KTString (Dval.dint64 (int64 inserted.Length))
+            | Error reason -> error reason
+          with ex ->
+            error ex.Message
+        | _ -> incorrectArgs ())
+      previewable = Impure
+      callEffects = set [ Effect.PackageWrite ]
+      deprecated = NotDeprecated }
 
 
     // Which branch is THIS run on: the boot's `--branch` / `DARK_BRANCH` / `current_branch`, or

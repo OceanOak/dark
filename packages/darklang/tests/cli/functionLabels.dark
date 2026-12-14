@@ -1,0 +1,312 @@
+/// Short labels are confined to search and view.
+module Darklang.Cli.Tests.FunctionLabels
+
+test projectValuesAreQualifiedWithTheirOwner = Instance.withInstance(fun i ->
+  let put(path: String, source: String) =
+    let (code, out) = Instance.runWithStdin(i, [ "import", "-", path ], source)
+    Instance.exitedWith(code, 0, out)
+
+  let value = put("/Me.List", "val map = 789")
+  let caller =
+    put(
+      "/Me",
+      "let both(): Int64 = List.map + Stdlib.List.length(Stdlib.List.map([1], fun x -> x + 1))")
+
+  let view(args: List<String>) =
+    Instance.output(i, Stdlib.List.prepend(args, "view"))
+    |> Stdlib.Cli.Tui.Text.stripSgr
+
+  let values = view([ "Me.both" ])
+  Stdlib.Test.all(
+    [ value
+      caller
+      Instance.says(values, "Me.List.map +", values)
+
+      Instance.says(values, "Stdlib.List.map(", values)
+
+      Instance.says(
+        view([ "Me.both", "--ast" ]),
+        "Value Me.List.map",
+        "value AST")
+
+      Stdlib.Test.equal(Instance.output(i, [ "eval", "Me.both()" ]), "790") ]))
+
+
+test labelsLeaveMethodCallsToTheSourcePrinter = Instance.withInstance(fun i ->
+  let (saved, msg) =
+    Instance.runWithStdin(
+      i,
+      [ "import", "-", "/Me" ],
+      "trait List<'a> =\n  let map(a: 'a): Int64\n\ntype A = { n: Int64 }\n\nimpl List for A =\n  let map(a: A): Int64 = a.n\n\nlet call(a: A): Int64 = List.map(a)")
+
+  let source = Instance.output(i, [ "view", "Me.call", "--raw" ])
+  let shown =
+    Instance.output(i, [ "view", "Me.call" ]) |> Stdlib.Cli.Tui.Text.stripSgr
+
+  let complete =
+    Instance.output(
+      i,
+      [ "eval"
+        "Darklang.Cli.Packages.View.complete(Darklang.Cli.initState(), [\"Me.List.ma\"]) |> Stdlib.List.map(fun c -> c.value)" ])
+
+  Stdlib.Test.all(
+    [ Instance.exitedWith(saved, 0, msg)
+      Instance.says(source, "List.map(a)", source)
+      Instance.says(shown, "List.map(a)", shown)
+      Instance.doesNotSay(shown, "Me.List.map(a)", shown)
+      Instance.doesNotSay(complete, "Me.List.map", complete)
+      Stdlib.Test.equal(
+        Instance.output(i, [ "eval", "Me.call(Me.A { n = 321 })" ]),
+        "321") ]))
+
+
+test nestedStdlibLabelsMatchInSearchSourceAndAst =
+  Instance.withInstance(fun i ->
+    let (code, out) =
+      Instance.runWithStdin(
+        i,
+        [ "import", "-", "/Client" ],
+        "let environment(key: String): Option<String> = Stdlib.Cli.Env.get(key)\nlet clip(text: String): String = Stdlib.Cli.Tui.Text.clipToWidth(text, 5)")
+
+    let check(caller: String, label: String): Stdlib.Test.Result =
+      let search =
+        Instance.output(i, [ "search", "--brief", "--fn", "--exact", label ])
+
+      let source =
+        Instance.output(i, [ "view", caller ]) |> Stdlib.Cli.Tui.Text.stripSgr
+
+      let ast =
+        Instance.output(i, [ "view", caller, "--ast" ])
+        |> Stdlib.Cli.Tui.Text.stripSgr
+
+      Stdlib.Test.all(
+        [ Stdlib.Test.expect(
+            Stdlib.String.startsWith(search, label + " "),
+            search)
+
+          Instance.says(
+            Instance.output(i, [ "view", label, "--ast" ]),
+            "/" + label + " (fn)",
+            "AST heading")
+
+          Instance.says(source, " " + label + "(", source)
+
+          Instance.says(ast, "FnName " + label, ast) ])
+
+    Stdlib.Test.all(
+      [ Instance.exitedWith(code, 0, out)
+        check("Client.environment", "Cli.Env.get")
+        check("Client.clip", "Cli.Tui.Text.clipToWidth") ]))
+
+
+test shortNamesDoNotChangeWriteTargets = Instance.withInstance(fun i ->
+  let declared = "let `Csv%2Fparse`(): Int64 = 803"
+  let (saved, message) =
+    Instance.runWithStdin(
+      i,
+      [ "import", "-", "/Acme" ],
+      "let `Csv/parse`(): Int64 = 801\n" + declared)
+
+  let name = "Acme.Csv%2Fparse"
+  let before = Instance.output(i, [ "view", name, "--raw" ])
+  let json = Instance.output(i, [ "search", "--json", "--fn", "Acme.Csv" ])
+  let (edited, out) = Instance.runWithStdin(i, [ "edit", name, "-" ], declared)
+  let (renamed, reason) = Instance.ran(i, [ "rename", name, "Acme.moved" ])
+  let after = Instance.output(i, [ "view", "Acme.moved", "--raw" ])
+  let moduleSource = Instance.output(i, [ "view", "Acme", "--raw" ])
+  Stdlib.Test.all(
+    [ Instance.exitedWith(saved, 0, message)
+      Instance.says(before, "803", before)
+      Instance.says(json, name, json)
+      Instance.says(json, "Acme.Csv/parse", json)
+      Instance.exitedWith(edited, 0, out)
+      Instance.exitedWith(renamed, 0, reason)
+      Instance.says(after, "803", after)
+      Instance.says(moduleSource, "801", moduleSource) ]))
+
+
+test shortLabelsAreNotWriteAliases = Instance.withInstance(fun i ->
+  let (opened, source) = Instance.ran(i, [ "view", "List.map", "--raw" ])
+  let (edited, error) =
+    Instance.runWithStdin(i, [ "edit", "List.map", "-" ], source)
+
+  let (hashed, reason) = Instance.ran(i, [ "hash", "List.map" ])
+  let json =
+    Instance.output(i, [ "search", "--json", "--fn", "--exact", "List.map" ])
+
+  Stdlib.Test.all(
+    [ Instance.exitedWith(opened, 0, source)
+      Instance.says(source, "Builtin.listMap", source)
+      Instance.exitedWith(edited, 1, error)
+      Instance.says(error, "Not found", error)
+      Instance.exitedWith(hashed, 1, reason)
+      Instance.says(json, "Darklang.Stdlib.List.map", json) ]))
+
+
+/// Exercise the command picker itself. A view label can resolve differently in edit.
+test editCompletesWithTheStoredOwner = Instance.withInstance(fun i ->
+  let complete(command: String) =
+    Instance.output(
+      i,
+      [ "eval"
+        $"Darklang.Cli.Registry.getCompletions(Darklang.Cli.initState(), \"{command} List.ma\") |> Stdlib.List.map(fun c -> c.value) |> Stdlib.String.join(\",\")" ])
+
+  let initial = complete("edit")
+  let put(home: String, code: String) =
+    let (status, out) = Instance.runWithStdin(i, [ "import", "-", home ], code)
+    Instance.exitedWith(status, 0, out)
+
+  let first = put("/Me.List", "let map(): Int64 = 101")
+  let other = put("/Aaa.Me.List", "let map(): Int64 = 202")
+  let options = complete("view")
+  let offered = complete("edit")
+  let target =
+    Stdlib.String.split(offered, ",")
+    |> Stdlib.List.head
+    |> Stdlib.Option.withDefault("")
+
+  let (status, out) =
+    Instance.runWithStdin(i, [ "edit", target, "-" ], "let map(): Int64 = 333")
+
+  Stdlib.Test.all(
+    [ Stdlib.Test.equal(initial, "")
+      first
+      other
+      Instance.says(options, "Me.List.map", options)
+      Instance.says(options, "Stdlib.List.map", options)
+      Stdlib.Test.equal(offered, "Me.List.map")
+      Instance.exitedWith(status, 0, out)
+      Stdlib.Test.equal(Instance.output(i, [ "eval", "Me.List.map()" ]), "333")
+
+      Stdlib.Test.equal(
+        Instance.output(i, [ "eval", "Aaa.Me.List.map()" ]),
+        "202") ]))
+
+
+test valueLabelsKeepTheirExactOwnerAndKind = Instance.withInstance(fun i ->
+  let put(home: String, code: String) =
+    let (status, out) = Instance.runWithStdin(i, [ "import", "-", home ], code)
+    Instance.exitedWith(status, 0, out)
+
+  let value = put("/Me.List", "val map = 700")
+  let caller = put("/Me", "let read(): Int64 = List.map")
+  let nested = put("/Aaa.Me.List", "let map(): Int64 = 300")
+  let sibling = put("/Bbb.Me.List", "val map = 400")
+  let owner = put("/Stdlib.List", "val map = 500")
+  let raw(path: String) = Instance.output(i, [ "view", path, "--raw" ])
+  let shown(path: String) =
+    Instance.output(i, [ "view", path ]) |> Stdlib.Cli.Tui.Text.stripSgr
+
+  let search =
+    Instance.output(i, [ "search", "--brief", "--exact", "List.map" ])
+
+  Stdlib.Test.all(
+    [ value
+      caller
+      nested
+      sibling
+      owner
+      Instance.says(search, "Darklang.Stdlib.List.map", search)
+      Instance.says(shown("Me.read"), "Me.List.map", "caller")
+      Stdlib.Test.equal(Instance.output(i, [ "eval", "Me.read()" ]), "700")
+      Instance.says(shown("Me.List.map"), "700", "value")
+
+      Instance.says(raw("Me.List.map"), "700", "raw value")
+
+      Instance.says(raw("/Me/List/map"), "700", "absolute value")
+
+      Instance.says(
+        Instance.output(i, [ "view", "Me.List.map", "--ast" ]),
+        "a value",
+        "AST")
+
+      Instance.says(raw("Aaa.Me.List.map"), "300", "nested function")
+
+      Instance.says(raw("Bbb.Me.List.map"), "400", "nested value")
+
+      Instance.says(shown("Stdlib.List.map"), "500", "project owner")
+
+      Instance.says(raw("Stdlib.List.map"), "500", "raw project owner")
+
+      Instance.says(
+        raw("Darklang.Stdlib.List.map"),
+        "Builtin.listMap",
+        "stdlib") ]))
+
+
+test fullNameWinsOverNestedSuffix = Instance.withInstance(fun i ->
+  let put(home: String, code: String) =
+    let (status, out) = Instance.runWithStdin(i, [ "import", "-", home ], code)
+    Instance.exitedWith(status, 0, out)
+
+  let first = put("/Me.List", "let map(): Int64 = 301")
+  let other = put("/Aaa.Me.List", "let map(): Int64 = 401")
+  let view(name: String, flags: List<String>) =
+    Instance.output(i, [ "view", name, ...flags ])
+
+  Stdlib.Test.all(
+    [ first
+      other
+      Instance.says(view("Me.List.map", []), "301", "source")
+
+      Instance.says(view("Me.List.map", [ "--ast" ]), "301", "AST")
+
+      Instance.says(view("Me.List.map", [ "--raw" ]), "301", "raw")
+
+      Instance.says(view("Aaa.Me.List.map", [ "--raw" ]), "401", "nested")
+
+      Instance.says(
+        view("Stdlib.List.map", [ "--raw" ]),
+        "Builtin.listMap",
+        "stdlib") ]))
+
+
+test literalVersionLikeNameStillOpensFromJson = Instance.withInstance(fun i ->
+  let put(code: String) =
+    let (status, out) = Instance.runWithStdin(i, [ "import", "-", "/Me" ], code)
+    Instance.exitedWith(status, 0, out)
+
+  let first = put("let original(): Int64 = 10")
+  let hash =
+    Instance.output(i, [ "hash", "--long", "Me.original" ])
+    |> Stdlib.String.replaceAll("fn ", "")
+
+  let name = "original@" + hash
+  let second =
+    put("let original(): Int64 = 20\nlet `" + name + "`(): Int64 = 30")
+
+  let json = Instance.output(i, [ "search", "--json", "--fn", name ])
+  let raw = Instance.output(i, [ "view", "Me." + name, "--raw" ])
+  Stdlib.Test.all(
+    [ first
+      second
+      Instance.says(json, "Me." + name, json)
+      Instance.says(raw, "30", raw)
+      Stdlib.Test.equal(
+        Instance.output(i, [ "eval", "Me.original()" ]),
+        "20") ]))
+
+
+test stdlibPrefixOpensTheBundledFunctionUntilAnExactOwnerClaimsIt =
+  Instance.withInstance(fun i ->
+    let put(home: String, code: String) =
+      let (status, out) =
+        Instance.runWithStdin(i, [ "import", "-", home ], code)
+
+      Instance.exitedWith(status, 0, out)
+
+    let raw(name: String) = Instance.output(i, [ "view", name, "--raw" ])
+    let unrelated = put("/Stdlib.Sample", "let keep(): Int64 = 300")
+    let original = raw("Stdlib.List.map")
+    let nested = put("/Aaa.Stdlib.List", "let map(): Int64 = 401")
+    let prefix = raw("Stdlib.List.map")
+    let claimed = put("/Stdlib.List", "let map(): Int64 = 501")
+    Stdlib.Test.all(
+      [ unrelated
+        Instance.says(original, "Builtin.listMap", original)
+        nested
+        Stdlib.Test.equal(prefix, original)
+        claimed
+        Instance.says(raw("Stdlib.List.map"), "501", "owner")
+        Instance.says(raw("Aaa.Stdlib.List.map"), "401", "nested")
+        Stdlib.Test.equal(raw("Darklang.Stdlib.List.map"), original) ]))

@@ -1,0 +1,31 @@
+module Darklang.PrettyPrinter.Tests
+
+/// A client can still construct the public source-printer context with its original fields.
+test sourcePrinterContextLiteral =
+  let ctx =
+    PrettyPrinter.ProgramTypes.Context
+      { branchId = SCM.Branch.mainBranchId
+        currentModule = []
+        currentFunction = None
+        width = 80
+        preferredLocation = None
+        liveValues = Stdlib.Dict.empty
+        breakForValues = false
+        comments = Stdlib.Dict.empty
+        trailingComments = Stdlib.Dict.empty
+        localFns = Stdlib.Dict.empty
+        oneLine = false
+        compactFnBody = false
+        hasComments = false
+        tripleQuoted = Stdlib.Dict.empty
+        spreads = Stdlib.Dict.empty
+        spellings = Stdlib.Dict.empty
+        textParts = Stdlib.Dict.empty
+        localNames = Stdlib.Dict.empty
+        knownBindings = None
+        bareNumbers = None }
+
+  PrettyPrinter.ProgramTypes.expr(
+    ctx,
+    LanguageTools.ProgramTypes.Expr.EInt64(1, 42))
+  |> Stdlib.Test.equal("42")

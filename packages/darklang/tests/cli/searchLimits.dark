@@ -7,9 +7,7 @@ test batchLimits = Instance.withInstance(fun i ->
     out
     |> Stdlib.String.splitOnNewline
     |> Stdlib.List.map(Stdlib.Cli.Tui.Text.stripSgr)
-    |> Stdlib.List.filter(fun line ->
-      Stdlib.String.contains(line, "Darklang.")
-      && Stdlib.String.contains(line, "):"))
+    |> Stdlib.List.filter(fun line -> Stdlib.String.contains(line, "):"))
 
   let (plainCode, plain) = Instance.ran(i, [ "search", "Csv", "--fn" ])
 
@@ -27,11 +25,7 @@ test batchLimits = Instance.withInstance(fun i ->
   Stdlib.Test.all(
     [ Instance.exitedWith(plainCode, 0, "single query")
       Instance.exitedWith(batchCode, 0, "batch queries")
-      Instance.says(
-        plain,
-        "Darklang.Stdlib.Csv.parse",
-        "module names find undocumented words")
-
+      Instance.says(plain, "Csv.parse", "module names find undocumented words")
       Instance.exitedWith(limitedCode, 0, "explicit limit")
       Stdlib.List.length(csvRows) >= 2 |> Stdlib.Test.equal(true)
 

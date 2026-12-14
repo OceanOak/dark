@@ -3,7 +3,7 @@ module Darklang.Cli.Tests.Search
 
 test searchMatchesModuleAndCamelCaseName = Instance.withInstance(fun i ->
   let output = Instance.output(i, [ "search", "string toList", "--fn" ])
-  if Stdlib.String.contains(output, "Darklang.Stdlib.String.toList") then
+  if Stdlib.String.contains(output, "String.toList") then
     Stdlib.Test.Result.Pass
   else
     Stdlib.Test.fail(
@@ -12,7 +12,7 @@ test searchMatchesModuleAndCamelCaseName = Instance.withInstance(fun i ->
 
 test searchMatchesModuleAndOperationName = Instance.withInstance(fun i ->
   let output = Instance.output(i, [ "search", "json parse", "--fn" ])
-  if Stdlib.String.contains(output, "Darklang.Stdlib.Json.parse") then
+  if Stdlib.String.contains(output, "Json.parse") then
     Stdlib.Test.Result.Pass
   else
     Stdlib.Test.fail(
@@ -21,11 +21,7 @@ test searchMatchesModuleAndOperationName = Instance.withInstance(fun i ->
 
 test searchFindsNestedHelpersFromParentModule = Instance.withInstance(fun i ->
   let output = Instance.output(i, [ "search", "AltJson.get", "--fn" ])
-  if
-    Stdlib.String.contains(
-      output,
-      "Darklang.Stdlib.AltJson.Helpers.getInt64Result")
-  then
+  if Stdlib.String.contains(output, "AltJson.Helpers.getInt64Result") then
     Stdlib.Test.Result.Pass
   else
     Stdlib.Test.fail(
@@ -45,11 +41,11 @@ test batchSearchKeepsQueriesIndependent = Instance.withInstance(fun i ->
 
   if
     Stdlib.String.contains(output, "Search results for: string toList")
-    && Stdlib.String.contains(output, "Darklang.Stdlib.String.toList")
+    && Stdlib.String.contains(output, "String.toList")
     && Stdlib.String.contains(output, "Search results for: json parse")
-    && Stdlib.String.contains(output, "Darklang.Stdlib.Json.parse")
+    && Stdlib.String.contains(output, "Json.parse")
     && Stdlib.String.contains(output, "Search results for: list map")
-    && Stdlib.String.contains(output, "Darklang.Stdlib.List.map")
+    && Stdlib.String.contains(output, "List.map")
   then
     Stdlib.Test.Result.Pass
   else
@@ -101,25 +97,16 @@ test concurrencyWordsFindWhatDarkHas = Instance.withInstance(fun i ->
     Stdlib.Cli.Tui.Text.stripSgr(Instance.said(i, [ "search", "parallel" ]))
 
   Stdlib.Test.all(
-    [ Instance.says(
-        async,
-        "Darklang.Stdlib.Exec.spawn",
-        "async finds Exec.spawn")
+    [ Instance.says(async, "Exec.spawn", "async finds Exec.spawn")
 
-      Instance.says(
-        mutex,
-        "Darklang.Stdlib.Cli.File.withLock",
-        "mutex finds withLock")
+      Instance.says(mutex, "Cli.File.withLock", "mutex finds withLock")
 
       Instance.says(
         channel,
         "dark docs processes",
         "channel points at the docs")
 
-      Instance.says(
-        parallel,
-        "Darklang.Stdlib.List.map",
-        "parallel finds List.map") ]))
+      Instance.says(parallel, "List.map", "parallel finds List.map") ]))
 
 
 /// A dotted name that finds nothing suggests real names, not a word per part.
@@ -145,10 +132,387 @@ test toolsRankAfterStdlib = Instance.withInstance(fun i ->
   let at = fun name ->
     Stdlib.String.indexOf(out, name) |> Stdlib.Option.withDefault(-1)
 
-  let stdlib = at("Darklang.Stdlib.AltJson.Format.escapeBytes")
+  let stdlib = at("AltJson.Format.escapeBytes")
   let cli = at("Darklang.Cli.jsonEscape")
   Stdlib.Test.all(
     [ Instance.says(out, "Darklang.Cli.jsonEscape", "the CLI's own fn shows")
       Stdlib.Test.expect(
         stdlib >= 0 && stdlib < cli,
         $"Stdlib ranks first:\n{out}") ]))
+
+
+/// Display names follow collisions. Saving and exporting use the original source rules.
+test stdlibLabelsOnlyAffectDisplay = Instance.withInstance(fun i ->
+  let run(args: List<String>) =
+    Instance.output(i, args) |> Stdlib.Cli.Tui.Text.stripSgr
+
+  let put(path: String, source: String) =
+    let (code, out) = Instance.runWithStdin(i, [ "import", "-", path ], source)
+    Instance.exitedWith(code, 0, out)
+
+  let caller = "Me.Labels.count"
+  let saved =
+    put("/Me.Labels", "let count(): Int64 = Stdlib.List.length([1,2,3])")
+
+  let raw = run([ "view", caller, "--raw" ])
+  let original = run([ "hash", "--long", caller ])
+  let before = run([ "view", caller ])
+  let search(name: String) =
+    run([ "search", "--fn", "--brief", "--exact", "Stdlib.List." + name ])
+
+  let short = search("length")
+  let viaLabel = run([ "view", "List.length", "--raw" ])
+  let canonical = run([ "view", "Stdlib.List.length", "--raw" ])
+  let (sourceCode, error) = Instance.ran(i, [ "eval", "List.length([1,2,3])" ])
+  let collision =
+    put("/Me.Labels.List", "let length(xs: List<Int64>): Int64 = 91")
+
+  let qualified = search("length")
+  let other = search("map")
+  let after = run([ "view", caller ])
+  let afterRaw = run([ "view", caller, "--raw" ])
+  let (edited, result) =
+    Instance.runWithStdin(i, [ "edit", caller, "-" ], afterRaw)
+
+  Stdlib.Test.all(
+    [ saved
+      Instance.says(before, "List.length(", before)
+      Instance.doesNotSay(before, "Stdlib.List.length(", before)
+      Instance.says(raw, "Stdlib.List.length(", raw)
+      Instance.says(short, "List.length ", short)
+      Instance.doesNotSay(short, "Stdlib.List.length ", short)
+      Stdlib.Test.equal(viaLabel, canonical)
+      Instance.exitedWith(sourceCode, 1, error)
+      collision
+      Instance.says(qualified, "Stdlib.List.length ", qualified)
+      Instance.says(after, "Stdlib.List.length(", after)
+      Instance.says(other, "List.map ", other)
+      Instance.doesNotSay(other, "Stdlib.List.map ", other)
+      Instance.exitedWith(edited, 0, result)
+      Stdlib.Test.equal(run([ "hash", "--long", caller ]), original)
+      Instance.says(
+        run([ "eval", caller + "()" ]),
+        "3",
+        "the saved caller still calls stdlib") ]))
+
+
+/// The two sides of a collision need distinct labels, even for a caller in the project's parent.
+test qualifiedCallsKeepTheirHashes = Instance.withInstance(fun i ->
+  let put(path: String, source: String) =
+    let (code, output) =
+      Instance.runWithStdin(i, [ "import", "-", path ], source)
+
+    Instance.exitedWith(code, 0, output)
+
+  let run(args: List<String>) =
+    Instance.output(i, args) |> Stdlib.Cli.Tui.Text.stripSgr
+
+  let saved =
+    put(
+      "/Me",
+      "let old(): List<Int64> = [1,2] |> Stdlib.List.map(fun n -> n + 2)")
+
+  let hash() = run([ "hash", "--long", "Me.old" ])
+  let original = hash()
+  let before = run([ "view", "Me.old" ])
+  let project = put("/Me.List", "let map(xs: List<Int64>): List<Int64> = [100]")
+  let both =
+    put(
+      "/Me",
+      "let both(): List<Int64> = List.map(Stdlib.List.map([1], fun n -> n))")
+
+  let search = run([ "search", "--fn", "--exact", "--brief", "List.map" ])
+  let shown = run([ "view", "Me.both" ])
+  let stronger = put("/Me.Stdlib.List", "let map(): Int64 = 101")
+  let ast = run([ "view", "Me.old", "--ast" ])
+  let (code, ambiguous) = Instance.ran(i, [ "view", "List.map" ])
+  let hints = Instance.said(i, [ "search", "--fn", "--exact", "List.maap" ])
+  let viewHints = Instance.said(i, [ "view", "List.maap" ])
+  Stdlib.Test.all(
+    [ saved
+      Instance.says(before, "|> List.map(", before)
+      project
+      both
+      Instance.says(search, "Me.List.map ", search)
+      Instance.says(search, "Stdlib.List.map ", search)
+      Instance.says(shown, "Me.List.map(Stdlib.List.map(", shown)
+      stronger
+      Instance.exitedWith(code, 1, ambiguous)
+      Instance.says(ambiguous, "Me.List.map", ambiguous)
+      Instance.says(ambiguous, "Darklang.Stdlib.List.map", ambiguous)
+      Instance.says(hints, "Me.List.map", hints)
+      Instance.says(hints, "Darklang.Stdlib.List.map", hints)
+      Instance.says(viewHints, "`Me.List.map`", viewHints)
+      Instance.says(viewHints, "`Darklang.Stdlib.List.map`", viewHints)
+      Instance.doesNotSay(viewHints, "`List.map`", viewHints)
+      Instance.says(ast, "PipeFnCall Darklang.Stdlib.List.map", ast)
+
+      Instance.says(
+        run([ "view", "Me.both" ]),
+        "Me.List.map(Darklang.Stdlib.List.map(",
+        "both calls")
+
+      Instance.says(
+        run([ "view", "Me.Stdlib.List.map", "--raw" ]),
+        "101",
+        "project")
+
+      Instance.says(
+        run([ "view", "Darklang.Stdlib.List.map", "--raw" ]),
+        "Builtin.listMap",
+        "stdlib")
+
+      Stdlib.Test.equal(hash(), original)
+      Stdlib.Test.equal(run([ "eval", "Me.old()" ]), "[3, 4]")
+      Stdlib.Test.equal(run([ "eval", "Me.both()" ]), "[100]") ]))
+
+
+test labelsFollowTheSelectedBranch = Instance.withInstance(fun i ->
+  let branch = "label-conflict"
+  let inBranch = [ "--branch", branch ]
+  let main = [ "--branch", "main" ]
+  let (created, msg) = Instance.ran(i, [ "branch", "create", branch ])
+  let (saved, output) =
+    Instance.runWithStdin(
+      i,
+      Stdlib.List.concat(inBranch, [ "import", "-", "/Me.List" ]),
+      "let length(): Int64 = 37")
+
+  let search =
+    [ "search", "--fn", "--brief", "--limit", "1", "--exact", "List.length" ]
+
+  let view = [ "view", "Stdlib.List.last" ]
+  let run(args: List<String>) =
+    Instance.output(i, args) |> Stdlib.Cli.Tui.Text.stripSgr
+
+  Stdlib.Test.all(
+    [ Instance.exitedWith(created, 0, msg)
+      Instance.exitedWith(saved, 0, output)
+      Instance.says(
+        run(Stdlib.List.concat(inBranch, search)),
+        "Stdlib.List.length ",
+        "hidden result")
+
+      Instance.says(
+        run(Stdlib.List.concat(inBranch, view)),
+        "Stdlib.List.length(list)",
+        "same module")
+
+      Instance.doesNotSay(
+        run(Stdlib.List.concat(main, search)),
+        "Stdlib.List.length ",
+        "main is unambiguous")
+
+      Instance.says(
+        run(Stdlib.List.concat(main, view)),
+        "getAt(list, length(list)",
+        "main keeps its local call") ]))
+
+
+/// Follow the displayed label from inside a project, before and after a real path claims it.
+test viewFollowsStdlibLabelFromProject = Instance.withInstance(fun i ->
+  let put(path: String, src: String) =
+    let (code, out) = Instance.runWithStdin(i, [ "import", "-", path ], src)
+    Instance.exitedWith(code, 0, out)
+
+  let saved =
+    put(
+      "/Me.Read",
+      "type Csv = { tag: Int64 }\nlet parse(x: Int64): Int64 = 797\nlet reader(s: String): Int64 =\n  let _ = Stdlib.Csv.parse(s)\n  1")
+
+  let shown() =
+    Instance.output(i, [ "view", "Me.Read.reader" ])
+    |> Stdlib.Cli.Tui.Text.stripSgr
+
+  let fromHere(label: String) =
+    let expr =
+      "let here = Darklang.Cli.Registry.executeCommand(\"nav\", Darklang.Cli.initState(), [\"/Me.Read\"])\n"
+      + $"(Darklang.Cli.Registry.executeCommand(\"view\", here, [\"{label}\", \"--raw\"])).exitCode"
+
+    Instance.output(i, [ "eval", expr ])
+
+  let before = shown()
+  let opened = fromHere("Csv.parse")
+  let project = put("/Me.Read.Csv", "let parse(): Int64 = 151")
+  Stdlib.Test.all(
+    [ saved
+      Instance.says(before, "= Csv.parse(s)", before)
+      Instance.says(opened, "let parse(text: String)", opened)
+      project
+      Instance.says(
+        shown(),
+        "= Stdlib.Csv.parse(s)",
+        "qualify the real collision")
+
+      Instance.says(
+        fromHere("Stdlib.Csv.parse"),
+        "let parse(text: String)",
+        "stdlib")
+
+      Instance.says(fromHere("Csv.parse"), "let parse(): Int64", "project") ]))
+
+
+test viewKeepsSameModuleCallsShort = Instance.withInstance(fun i ->
+  let view =
+    Instance.output(i, [ "view", "Stdlib.List.last" ])
+    |> Stdlib.Cli.Tui.Text.stripSgr
+
+  Instance.says(view, "getAt(list, length(list) - 1)", view))
+
+
+test stdlibLabelsDistinguishBundledItems = Instance.withInstance(fun i ->
+  let run(args: List<String>) =
+    Instance.output(i, args) |> Stdlib.Cli.Tui.Text.stripSgr
+
+  let check(name: String, from: String) =
+    let wanted = "Stdlib." + name
+    let search = run([ "search", "--fn", "--exact", "--brief", wanted ])
+    let expected = run([ "view", wanted, "--raw" ])
+    let inModule =
+      $"let here = Darklang.Cli.Registry.executeCommand(\"nav\", Darklang.Cli.initState(), [\"/{from}\"])\n"
+      + $"(Darklang.Cli.Registry.executeCommand(\"view\", here, [\"{wanted}\", \"--raw\"])).exitCode"
+
+    Stdlib.Test.all(
+      [ Stdlib.Test.expect(
+          Stdlib.String.startsWith(search, wanted + " "),
+          search)
+
+        Instance.says(run([ "eval", inModule ]), expected, wanted) ])
+
+  Stdlib.Test.all(
+    [ check("Env.get", "Darklang.Stdlib.Cli")
+      check("Text.clipToWidth", "Darklang.Stdlib.Cli.Tui")
+      check("DateTime.parse", "Darklang.Stdlib.Json.Tests")
+      Instance.says(
+        run([ "view", "Stdlib.Cli.Posix.getenv" ]),
+        "Stdlib.Env.get(name)",
+        "body") ]))
+
+
+test completeShortStdlibFunctions = Instance.withInstance(fun i ->
+  let complete() =
+    Instance.output(
+      i,
+      [ "eval"
+        "Darklang.Cli.Packages.View.complete(Darklang.Cli.initState(), [\"List.ma\"]) |> Stdlib.List.map(fun c -> c.value)" ])
+
+  let interactive() =
+    let expr =
+      "let nav = Darklang.Cli.Packages.NavInteractive.buildState(Darklang.SCM.Branch.mainBranchId, Darklang.Cli.Packages.PackageLocation.Module([]))\n"
+      + "(Darklang.Cli.Packages.NavInteractive.performSearch({ nav with searchQuery = \"List.map\" })).items |> Stdlib.List.map(fun item -> item.name)"
+
+    Instance.output(i, [ "eval", expr ])
+
+  let before = complete()
+  let beforeSearch = interactive()
+  let (saved, output) =
+    Instance.runWithStdin(
+      i,
+      [ "import", "-", "/Me.List" ],
+      "let map(): Int64 = 37")
+
+  let after = complete()
+  let afterSearch = interactive()
+  let slashLabels =
+    Instance.output(
+      i,
+      [ "eval"
+        "Darklang.Cli.Packages.View.complete(Darklang.Cli.initState(), [\"/List/ma\"]) |> Stdlib.List.map(fun c -> c.value)" ])
+
+  Stdlib.Test.all(
+    [ Instance.says(before, "\"List.map\"", before)
+      Instance.exitedWith(saved, 0, output)
+      Instance.says(beforeSearch, "\"List.map\"", "interactive search")
+      Stdlib.Test.equal(slashLabels, after)
+      Instance.says(
+        afterSearch,
+        "\"Me.List.map\"",
+        "interactive project result")
+
+      Instance.says(
+        afterSearch,
+        "\"Stdlib.List.map\"",
+        "interactive stdlib result")
+
+      Instance.says(after, "\"Me.List.map\"", "qualified project completion")
+      Instance.doesNotSay(after, "\"List.map\"", "ambiguous completion")
+      Instance.says(after, "\"Stdlib.List.map\"", "qualified stdlib completion")
+
+      Instance.says(
+        Instance.output(i, [ "view", "List.map", "--raw" ]),
+        "37",
+        "project body")
+
+      Instance.says(after, "\"List.map2\"", after) ]))
+
+
+test searchHintsKeepTheOwnerOfAProjectFunction = Instance.withInstance(fun i ->
+  let (code, output) =
+    Instance.runWithStdin(
+      i,
+      [ "import", "-", "/Stdlib.Csv" ],
+      "/// zephyr kelp\nlet parse(): Int64 = 701")
+
+  let query = [ "search", "--fn", "zephyr kelp zzzqqq" ]
+  let check(out: String): Stdlib.Test.Result =
+    Stdlib.Test.all(
+      [ Instance.says(out, "Stdlib.Csv.parse", "the project function")
+        Instance.doesNotSay(
+          out,
+          "Darklang.Stdlib.Csv.parse",
+          "a different owner's function") ])
+
+  Stdlib.Test.all(
+    [ Instance.exitedWith(code, 0, output)
+      check(Instance.said(i, query))
+      check(Instance.said(i, Stdlib.List.append(query, "--json")))
+      Instance.says(
+        Instance.output(i, [ "view", "Stdlib.Csv.parse" ]),
+        "701",
+        "project source")
+
+      Instance.says(
+        Instance.output(i, [ "view", "Stdlib.Csv.parse", "--ast" ]),
+        "701",
+        "project AST")
+
+      Instance.says(
+        Instance.output(i, [ "view", "/Stdlib.Csv.parse", "--raw" ]),
+        "701",
+        "absolute project path")
+
+      Instance.doesNotSay(
+        Instance.output(i, [ "view", "Darklang.Stdlib.Csv.parse", "--raw" ]),
+        "701",
+        "bundled function") ]))
+
+
+/// A reference can outlive the history of its recorded name. Its hash still identifies the body.
+test unverifiedStdlibReferenceShowsOnlyItsHash =
+  let ctx = PrettyPrinter.ProgramTypes.Context.forMain
+  let real =
+    LanguageTools.ProgramTypes.parsePackageLocation(
+      "Darklang.Stdlib.List.length")
+
+  let unknown =
+    LanguageTools.ProgramTypes.parsePackageLocation(
+      "Darklang.Stdlib.Unbound.probe")
+
+  match LanguageTools.PackageManager.Function.find(ctx.branchId, real) with
+  | None -> Stdlib.Test.fail("the fixture needs Stdlib.List.length")
+  | Some(hash) ->
+    let ref =
+      LanguageTools.ProgramTypes.NameResolution
+        { originalName = [ "Unbound", "probe" ]
+          resolved =
+            Ok(
+              LanguageTools.ProgramTypes.ResolvedName
+                { name =
+                    LanguageTools.ProgramTypes.FQFnName.FQFnName.Package(hash)
+                  location = Some(unknown) }) }
+
+    let expr = LanguageTools.ProgramTypes.Expr.EFnName(1, ref, [], [])
+    PrettyPrinter.ProgramTypes.expr(
+      Cli.Packages.View.bodyContext(ctx, expr),
+      expr)
+    |> Stdlib.Test.equal(LanguageTools.ProgramTypes.hashToString(hash))

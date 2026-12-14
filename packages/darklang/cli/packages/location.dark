@@ -21,6 +21,10 @@ let parseRelativeTo(
       let relativeParts = Stdlib.String.split(location, ".")
       Stdlib.List.concat(currentPath, relativeParts)
 
+  fromParts(parts)
+
+
+let fromParts(parts: List<String>): Result<LanguageTools.ProgramTypes.PackageLocation, String> =
   match parts with
   | [] -> Error("Empty location")
   | [name] ->
