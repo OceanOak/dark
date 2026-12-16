@@ -157,7 +157,8 @@ let private aProgramCapturesEachStream =
       task {
         let program =
           "let c = Stdlib.Cli.Output.capture(fun () -> "
-          + "let _ = Stdlib.print(\"a\") in let _ = Stdlib.printError(\"b\") in Stdlib.print(\"c\")) in "
+          + "let _ = Stdlib.print(\"a\") in "
+          + "let _ = Stdlib.Cli.Stderr.write(\"b\") in Stdlib.print(\"c\")) in "
           + "[ c.all, c.stdout, c.stderr ]"
         let! (out, code) = Tests.CliInstance.runWithExit i [ "eval"; program ]
         Expect.equal code 0L $"the eval succeeds: {out}"

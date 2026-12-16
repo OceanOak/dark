@@ -877,7 +877,7 @@ let callNative(name: String, args: List<Jq.Parser.Ast>, env: Env, input: Out): S
       match input.value with
       | Text(s) -> s
       | other -> Jq.Value.toJson(other)
-    let _ = Stdlib.printError(shown)
+    let _ = Stdlib.Cli.Stderr.write(shown)
     one(input)
   | ("modulemeta", []) ->
     match input.value with

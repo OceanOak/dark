@@ -405,7 +405,7 @@ let printStream(o: Options, s: Jq.Eval.Stream, state: RunState): RunState =
   | Failed(Halted(code, shown)) ->
     let _ =
       match shown with
-      | Some(Text(m)) -> Stdlib.printError(m)
+      | Some(Text(m)) -> Stdlib.Cli.Stderr.write(m)
       | Some(Null) -> ()
       | Some(other) -> Stdlib.printErrorLine(Jq.Value.toJson(other))
       | None -> ()
