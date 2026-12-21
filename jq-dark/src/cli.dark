@@ -29,7 +29,11 @@ type Options =
     /// --stream: each input as its [path, leaf] events
     stream: Bool
     /// What the words after the query are: "files", "args" or "jsonargs"
-    restAre: String }
+    restAre: String
+    /// What to print in place of running a query: "help", "version", or "" to run
+    show: String
+    /// The text to read as stdin; None reads the real one
+    stdin: Stdlib.Option.Option<String> }
 
 
 val defaults: Options =
@@ -53,7 +57,9 @@ val defaults: Options =
       monochrome = false
       colors = Jq.Value.defaultColors
       stream = false
-      restAre = "files" }
+      restAre = "files"
+      show = ""
+      stdin = Option.None }
 
 
 /// One short flag letter
@@ -66,6 +72,8 @@ let shortFlag(o: Options, c: Char): Result<Options, String> =
   | 'R' -> Result.Ok({ o with rawInput = true })
   | 's' -> Result.Ok({ o with slurp = true })
   | 'e' -> Result.Ok({ o with exitStatus = true })
+  | 'h' -> Result.Ok({ o with show = "help" })
+  | 'v' -> Result.Ok({ o with show = (if o.show == "help" then "help" else "version") })
   | 'M' -> Result.Ok({ o with monochrome = true })
   | 'C' -> Result.Ok({ o with color = true })
   | 'a' -> Result.Ok(o)
@@ -78,7 +86,7 @@ let shortFlag(o: Options, c: Char): Result<Options, String> =
 val booleanLongFlags: List<String> =
   [ "--compact-output", "--raw-output", "--join-output", "--null-input", "--raw-input", "--slurp"
     "--exit-status", "--monochrome-output", "--sort-keys", "--tab", "--args", "--jsonargs"
-    "--raw-output0", "--color-output", "--stream" ]
+    "--raw-output0", "--color-output", "--stream", "--help", "--version" ]
 
 
 /// As gojq reads `-x...`: short flags, unless a character that is neither a flag nor a letter
@@ -127,6 +135,9 @@ let parseFlags(args: List<String>, o: Options, afterDashDash: Bool): Result<Opti
       | "--raw-input" -> parseFlags(rest, { o with rawInput = true }, false)
       | "--slurp" -> parseFlags(rest, { o with slurp = true }, false)
       | "--exit-status" -> parseFlags(rest, { o with exitStatus = true }, false)
+      | "--help" -> parseFlags(rest, { o with show = "help" }, false)
+      | "--version" ->
+        parseFlags(rest, { o with show = (if o.show == "help" then "help" else "version") }, false)
       | "--monochrome-output" -> parseFlags(rest, { o with monochrome = true }, false)
       | "--color-output" -> parseFlags(rest, { o with color = true }, false)
       | "--stream" -> parseFlags(rest, { o with stream = true }, false)
@@ -273,9 +284,14 @@ type Input =
 /// nothing more, as gojq does
 let readSources(o: Options): List<(String * Result<String, String>)> =
   let names = if Stdlib.List.isEmpty(o.files) then [ "-" ] else o.files
-  Stdlib.List.map(names, fun name ->
+  let firstStdin = Stdlib.List.findFirstIndex(names, fun name -> name == "-")
+  Stdlib.List.indexedMap(names, fun (i, name) ->
     if name == "-" then
-      ("<stdin>", Result.Ok(Stdlib.Cli.Stdin.readAll() |> Stdlib.Result.withDefault("")))
+      let text =
+        match o.stdin with
+        | Some(given) -> if firstStdin == Option.Some(i) then given else ""
+        | None -> Stdlib.Cli.Stdin.readAll() |> Stdlib.Result.withDefault("")
+      ("<stdin>", Result.Ok(text))
     else
       match Stdlib.Cli.File.readText(name) with
       | Ok(text) -> (name, Result.Ok(text))
@@ -362,7 +378,7 @@ type RunState =
 
 /// Prints the outputs of one stream, and any error that ends it
 let printStream(o: Options, s: Jq.Eval.Stream, state: RunState): RunState =
-  match s with
+  match Jq.Eval.force(s) with
   | Done -> state
   | Last(out) -> printStream(o, Jq.Eval.Stream.Yield(out, fun _ -> Jq.Eval.Stream.Done), state)
   | Yield(out, rest) ->
@@ -373,9 +389,10 @@ let printStream(o: Options, s: Jq.Eval.Stream, state: RunState): RunState =
       { state with exitCode = 5 }
     else
       let _ =
-        if o.nulSeparated then Stdlib.print(text + nul)
-        else if o.joinOutput then Stdlib.print(text)
-        else Stdlib.printLine(text)
+        // As written: jq's output is data, and colour codes in it must survive a pipe.
+        if o.nulSeparated then Stdlib.printAsWritten(text + nul)
+        else if o.joinOutput then Stdlib.printAsWritten(text)
+        else Stdlib.printAsWritten(text + "\n")
       printStream(o, rest(()), { state with last = Option.Some(out.value) })
   | Failed(Raised(v)) ->
     let message =
@@ -407,7 +424,7 @@ let printStream(o: Options, s: Jq.Eval.Stream, state: RunState): RunState =
       match shown with
       | Some(Text(m)) -> Stdlib.Cli.Stderr.write(m)
       | Some(Null) -> ()
-      | Some(other) -> Stdlib.printErrorLine(Jq.Value.toJson(other))
+      | Some(other) -> Stdlib.Cli.Stderr.write(Jq.Value.toJson(other))
       | None -> ()
     { state with exitCode = code, halted = true }
 
@@ -459,18 +476,123 @@ let withDeps(env: Jq.Eval.Env, deps: List<(Jq.Parser.Import * Jq.Modules.Depende
 val nativeOverrides: List<String> = [ "inputs" ]
 
 
+/// builtin.jq's definitions, by name/arity. A val, so the source is parsed once, when this
+/// module is loaded, and not at every start
+val library: Result<Dict<String, Jq.Parser.FnDef>, String> =
+  Jq.Parser.parseLibrary(Jq.Prelude.source)
+  |> Stdlib.Result.map(fun defs ->
+    defs
+    |> Stdlib.List.filter(fun d -> Stdlib.Bool.not(Stdlib.List.contains(nativeOverrides, d.name)))
+    |> Stdlib.List.map(fun d -> (d.name + "/" + Stdlib.display(Stdlib.List.length(d.params)), d))
+    |> Stdlib.Dict.fromList)
+
+
 let baseEnv(): Result<Jq.Eval.Env, String> =
-  let defs = Jq.Parser.parseLibrary(Jq.Prelude.source)?
-  let kept = Stdlib.List.filter(defs, fun d -> Stdlib.Bool.not(Stdlib.List.contains(nativeOverrides, d.name)))
-  let library =
-    Stdlib.Dict.fromList(Stdlib.List.map(kept, fun d -> (d.name + "/" + Stdlib.display(Stdlib.List.length(d.params)), d)))
-  Result.Ok(
-    Jq.Eval.Env { vars = Dict {}, fns = Dict {}, labels = Dict {}, inputs = [], filename = Option.None, library = library })
+  library
+  |> Stdlib.Result.map(fun defs ->
+    Jq.Eval.Env { vars = Dict {}, fns = Dict {}, labels = Dict {}, inputs = [], filename = Option.None, library = defs })
 
 
 let main(args: List<String>): Int64 =
+  mainWith(args, Option.None)
+
+
+/// Runs test cases in one process, which is far quicker than a process each. <param args> is
+/// one path, to a JSON array of cases, each `{"args": [...], "input": "..."}`. Prints a JSON
+/// line for each case as it finishes: its exit code, and what it wrote to stdout and to stderr.
+let batch(args: List<String>): Int64 =
+  let cases =
+    match args with
+    | [path] ->
+      readFile(path)
+      |> Stdlib.Result.andThen(fun text ->
+        match Jq.Value.parseOneAt(text) with
+        | Ok(Array(cases)) -> Result.Ok(cases)
+        | _ -> Result.Error("not a JSON array of cases: " + path))
+    | _ -> Result.Error("batch takes one path")
+  match cases with
+  | Error(e) ->
+    let _ = Stdlib.printErrorLine("jq-dark: " + e)
+    2
+  | Ok(cases) ->
+    let _ =
+      Stdlib.List.iter(cases, fun c ->
+        match c with
+        | Object(fields) ->
+          let words =
+            match Stdlib.Dict.get(fields, "args") with
+            | Some(Array(items)) ->
+              Stdlib.List.filterMap(items, fun item ->
+                match item with
+                | Text(word) -> Option.Some(word)
+                | _ -> Option.None)
+            | _ -> []
+          let input =
+            match Stdlib.Dict.get(fields, "input") with
+            | Some(Text(text)) -> text
+            | _ -> ""
+          let ran = Stdlib.Cli.Output.capture(fun _ -> mainWith(words, Option.Some(input)))
+          let line =
+            Jq.Value.toJson(
+              Jq.Value.Value.Object(
+                Stdlib.Dict.fromList(
+                  [ ("code", Jq.Value.int(ran.value)),
+                    ("out", Jq.Value.Value.Text(ran.stdout)),
+                    ("err", Jq.Value.Value.Text(ran.stderr)) ])))
+          Stdlib.printAsWritten(line + "\n")
+        | _ -> ())
+    0
+
+
+/// jq, reading <param input> as stdin when it is given
+/// The version of gojq this is a port of
+val version: String = "0.12.20"
+
+
+val helpText: String =
+  "jq-dark - gojq ported to Darklang
+
+Version: " + version + "
+
+Synopsis:
+  % echo '{\"foo\": 128}' | jq-dark '.foo'
+
+Usage:
+  jq-dark [OPTIONS]
+
+Command Options:
+  -r, --raw-output          output raw strings
+      --raw-output0         implies -r with NUL character delimiter
+  -j, --join-output         implies -r with no newline delimiter
+  -c, --compact-output      output without pretty-printing
+      --indent number       number of spaces for indentation
+      --tab                 use tabs for indentation
+  -C, --color-output        output with colors even if piped
+  -M, --monochrome-output   output without colors
+  -n, --null-input          use null as input value
+  -R, --raw-input           read input as raw strings
+      --stream              parse input in stream fashion
+  -s, --slurp               read all inputs into an array
+  -f, --from-file           load query from file
+  -L, --library-path dir    directory to search modules from
+      --arg name value      set a string value to a variable
+      --argjson name value  set a JSON value to a variable
+      --slurpfile name file set the JSON contents of a file to a variable
+      --rawfile name file   set the contents of a file to a variable
+      --args                consume remaining arguments as positional string values
+      --jsonargs            consume remaining arguments as positional JSON values
+  -e, --exit-status         exit 1 when the last value is false or null
+  -v, --version             display version information
+
+Help Option:
+  -h, --help                display this help information
+"
+
+
+let mainWith(args: List<String>, input: Stdlib.Option.Option<String>): Int64 =
   let withColors =
     parseFlags(args, defaults, false)
+    |> Stdlib.Result.map(fun o -> { o with stdin = input })
     |> Stdlib.Result.andThen(fun o ->
       match Stdlib.Env.get("GOJQ_COLORS") with
       | Some(spec) when spec != "" && o.color ->
@@ -480,6 +602,12 @@ let main(args: List<String>): Int64 =
   | Error(e) ->
     let _ = Stdlib.printErrorLine("jq-dark: " + e)
     flagErrorExit(e)
+  | Ok(o) when o.show == "help" ->
+    let _ = Stdlib.printLine(helpText)
+    0
+  | Ok(o) when o.show == "version" ->
+    let _ = Stdlib.printLine("jq-dark " + version)
+    0
   | Ok(o) ->
     let source =
       match o.queryFile with

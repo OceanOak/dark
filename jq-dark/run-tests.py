@@ -26,12 +26,15 @@ import yaml
 HERE = pathlib.Path(__file__).resolve().parent
 TESTS = HERE / "testdata" / "test.yaml"
 DARK = HERE / "dark"
+DEFAULT_JQ = f"{DARK} run Jq.Cli.main"
+# How many Dark processes share the cases that can run in a batch
+BATCHES = 8
 
 # Exit codes as gojq numbers them
 EXIT_DEFAULT_ERR = 5
 
 # What we do not attempt yet; these are counted as skipped, not failed
-SKIP_FLAGS = ("--yaml-input", "--yaml-output", "--seq", "--stream-errors")
+SKIP_FLAGS = ("--yaml-input", "--yaml-output")
 
 
 # Tests that take 15 s or more on the Debug build (big arrays and objects updated in place);
@@ -50,9 +53,17 @@ SLOW = {
     "update-assignment operator against large object",
 }
 
+# Slow cases whose name other, quick cases share: known by their query. 100,000 levels of
+# recursion, 7 to 10 s each
+SLOW_QUERIES = {
+    "def f: . as $x | $x, ($x + 1 | f); last(limit(100000; f))",
+    "100000 as $x | def f: if . == $x then . else . + 1 | f end; f",
+}
+
 
 def is_slow(tc):
-    return tc["name"].rsplit(" #", 1)[0] in SLOW
+    return (tc["name"].rsplit(" #", 1)[0] in SLOW
+            or any(a in SLOW_QUERIES for a in tc.get("args") or []))
 
 
 def skip_reason(tc, run_all=False):
@@ -65,9 +76,11 @@ def skip_reason(tc, run_all=False):
 
 
 def run_one(tc, timeout, jq):
+    """One case in a process of its own."""
     args = [*jq, *(tc.get("args") or [])]
     # gojq's own test run fixes the local zone at UTC-7 (cli_test.go); the port reads TZ
-    env = dict(os.environ, TZ="UTC+7")
+    # JQ_DARK_TIMEOUT=0: ./dark's own limit is for runs by hand; each test has the limit below
+    env = dict(os.environ, TZ="UTC+7", JQ_DARK_TIMEOUT="0")
     for e in tc.get("env") or []:
         k, v = e.split("=", 1)
         env[k] = v
@@ -78,9 +91,12 @@ def run_one(tc, timeout, jq):
     except subprocess.TimeoutExpired:
         return {"outcome": "timeout", "seconds": timeout}
     out = p.stdout.decode("utf-8", "replace")
-    err = p.stderr.decode("utf-8", "replace").replace("jq-dark: ", "").replace("gojq: ", "")
-    code = p.returncode
-    secs = round(time.time() - start, 2)
+    err = p.stderr.decode("utf-8", "replace")
+    return judge(tc, out, err, p.returncode, round(time.time() - start, 2))
+
+
+def judge(tc, out, err, code, secs):
+    err = err.replace("jq-dark: ", "").replace("gojq: ", "")
     expected = tc.get("expected") or ""
     want_err = tc.get("error") or ""
     problems = []
@@ -103,19 +119,73 @@ def run_one(tc, timeout, jq):
             "stdout": out, "stderr": err, "exit": code, "seconds": secs}
 
 
+def run_batch(cases, number, timeout):
+    """Many cases in one Dark process (Jq.Cli.batch): a few milliseconds each, against about
+    40 ms for a process each. Returns the results of the cases that passed; the caller runs the
+    rest on their own, so a batch can only make a run quicker, never change what it finds.
+
+    A case that stops the Dark process (a runtime error the port does not catch) ends its
+    batch early. It is left for the caller, and a new batch takes the cases after it."""
+    results = {}
+    left = cases
+    while left:
+        lines, secs = batch_lines(left, number, timeout)
+        for tc, line in zip(left, lines):
+            try:
+                got = json.loads(line)
+                r = judge(tc, got["out"], got["err"], got["code"], secs)
+            except (ValueError, KeyError, TypeError):
+                lines = lines[:left.index(tc)]
+                break
+            if r["outcome"] == "pass":
+                results[tc["name"]] = r
+        # the case after the last line is the one that stopped the batch: skip it
+        left = left[len(lines) + 1:]
+    return results
+
+
+def batch_lines(cases, number, timeout):
+    """The JSON lines one Jq.Cli.batch process printed, one for each case it finished, and
+    the seconds a case took on average."""
+    path = HERE / f".batch-{os.getpid()}-{number}.json"
+    path.write_text(json.dumps([{"args": tc["args"], "input": tc.get("input") or ""}
+                                for tc in cases]))
+    env = dict(os.environ, TZ="UTC+7", JQ_DARK_TIMEOUT="0")
+    start = time.time()
+    try:
+        p = subprocess.run([str(DARK), "run", "Jq.Cli.batch", path.name], capture_output=True,
+                           stdin=subprocess.DEVNULL, timeout=timeout, env=env, cwd=HERE)
+        text = p.stdout
+    except subprocess.TimeoutExpired as e:
+        text = e.stdout or b""
+    finally:
+        path.unlink(missing_ok=True)
+    # not splitlines(): that also breaks at characters a case may print, such as U+0085
+    lines = text.decode("utf-8", "replace").split("\n")[:-1]
+    return lines, round((time.time() - start) / max(len(lines), 1), 3)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--filter", default="")
-    ap.add_argument("--jobs", type=int, default=8)
+    ap.add_argument("--jobs", type=int, default=12)
     ap.add_argument("--show", type=int, default=0, help="print this many failures in full")
     ap.add_argument("--timeout", type=float, default=60)
     ap.add_argument("--tests", default=str(TESTS), help="the file of cases to run")
-    ap.add_argument("--jq", default=f"{DARK} run Jq.Cli.main", help="the jq command to test")
+    ap.add_argument("--jq", default=DEFAULT_JQ, help="the jq command to test")
+    ap.add_argument("--no-batch", action="store_true",
+                    help="a process for every case, as gojq's tests are judged")
     ap.add_argument("--all", action="store_true", help="also run the SLOW tests")
     opts = ap.parse_args()
     jq = shlex.split(opts.jq)
 
-    cases = yaml.safe_load(pathlib.Path(opts.tests).read_text())
+    # the C loader, where PyYAML has it: 0.02 s against 0.2 s
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    cases = yaml.load(pathlib.Path(opts.tests).read_text(), Loader=loader)
+    # jq-dark's own small versions of the slow tests, so the quick suite covers their code
+    small = HERE / "testdata" / "slow-small.yaml"
+    if pathlib.Path(opts.tests).resolve() == (HERE / "testdata" / "test.yaml").resolve() and small.exists():
+        cases += yaml.load(small.read_text(), Loader=loader)
     # Names repeat in test.yaml, so a case is known by its name and position
     for i, c in enumerate(cases):
         c["name"] = f"{c['name']} #{i}"
@@ -133,7 +203,17 @@ def main():
             todo.append(tc)
 
     started = time.time()
+    ran = len(todo)
     with concurrent.futures.ThreadPoolExecutor(opts.jobs) as pool:
+        # jq-dark's own cases go through Jq.Cli.batch first, a few processes for all of them.
+        # Not the slow ones, nor one that sets the environment, which a batch shares
+        if opts.jq == DEFAULT_JQ and not opts.no_batch:
+            quick = [tc for tc in todo if not tc.get("env") and not is_slow(tc)]
+            # dealt out in turn, so that the slower cases, which sit together, are spread
+            chunks = [quick[i::BATCHES] for i in range(BATCHES) if quick[i::BATCHES]]
+            for done in pool.map(lambda c: run_batch(c[1], c[0], 120), enumerate(chunks)):
+                results.update(done)
+            todo = [tc for tc in todo if tc["name"] not in results]
         futures = {pool.submit(run_one, tc, opts.timeout, jq): tc for tc in todo}
         for f in concurrent.futures.as_completed(futures):
             results[futures[f]["name"]] = f.result()
@@ -141,7 +221,6 @@ def main():
     by = {}
     for r in results.values():
         by[r["outcome"]] = by.get(r["outcome"], 0) + 1
-    ran = len(todo)
     passed = by.get("pass", 0)
     (HERE / "results.json").write_text(json.dumps(results, indent=1, sort_keys=True))
 

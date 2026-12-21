@@ -1,0 +1,96 @@
+# Small versions of the slow tests in test.yaml (run-tests.py's SLOW list), so the quick
+# suite checks the same code paths in a second. Expected outputs are from gojq 9520d92.
+# The full-size tests (--all) check speed.
+- name: function declaration and recursive call (small)
+  args:
+    - 'def f: . as $x | $x, ($x + 1 | f); last(limit(2000; f))'
+  input: '0'
+  expected: '1999
+
+    '
+- name: function declaration and recursive call (small)
+  args:
+    - '2000 as $x | def f: if . == $x then . else . + 1 | f end; f'
+  input: '0'
+  expected: '2000
+
+    '
+- name: del function against large array with select (small)
+  args:
+    - '[range(.)] | (5,7) as $x | del(.[] | select(. % $x == 0)) | add'
+  input: '2000'
+  expected: '1600000
+
+    1713715
+
+    '
+- name: del function against large array with slicing (small)
+  args:
+    - '[range(.)] | del(.[range(length) | {start:.,end:(.+1)}])'
+  input: '2000'
+  expected: '[]
+
+    '
+- name: assignment operator against large array (small)
+  args:
+    - '[range(.)] | .[] = 1 | add'
+  input: '2000'
+  expected: '2000
+
+    '
+- name: assignment operator against large array with select (small)
+  args:
+    - '[range(.)] | (.[] | select(. % 2 > 0)) = 1 | add'
+  input: '2000'
+  expected: '1000000
+
+    '
+- name: assignment operator against large array with range (small)
+  args:
+    - '[range(.)] | .[range(length)] = 1 | add'
+  input: '2000'
+  expected: '2000
+
+    '
+- name: assignment operator against large array with slicing (small)
+  args:
+    - '[range(.)] | .[range(length) | {start:.,end:(.+1)}] = [1] | add'
+  input: '2000'
+  expected: '2000
+
+    '
+- name: assignment operator against large object (small)
+  args:
+    - '[{key:range(.)|tostring}] | from_entries | .[] = 1 | add'
+  input: '2000'
+  expected: '2000
+
+    '
+- name: assignment operator constructing large array (small)
+  args:
+    - .[range(2000)] = 1 | add
+  input: 'null'
+  expected: '2000
+
+    '
+- name: update-assignment operator against large array (small)
+  args:
+    - '[range(.)] | .[] |= . * 2 | add'
+  input: '2000'
+  expected: '3998000
+
+    '
+- name: update-assignment operator against large array with select (small)
+  args:
+    - '[range(.)] | (.[] | select(. % 2 > 0)) |= (. * 2) | add'
+  input: '2000'
+  expected: '2999000
+
+    '
+- name: update-assignment operator against large object (small)
+  args:
+    - '[range(.) | {key:tostring,value:.}] | from_entries | .[] |= . * 2 | add'
+  input: '2000'
+  expected: '3998000
+
+    '

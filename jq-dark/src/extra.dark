@@ -36,8 +36,8 @@ let captureValue(name: Stdlib.Option.Option<String>, c: Stdlib.Option.Option<Std
   | Some(cap) ->
     Jq.Value.Value.Object(
       Stdlib.Dict.fromList(
-        [ ("offset", Jq.Value.int(cap.range.start))
-          ("length", Jq.Value.int(cap.range.end - cap.range.start))
+        [ ("offset", Jq.Value.int(cap.codepointRange.start))
+          ("length", Jq.Value.int(cap.codepointRange.end - cap.codepointRange.start))
           ("string", Jq.Value.Value.Text(cap.text))
           ("name", nameValue) ]))
   | None ->
@@ -68,8 +68,8 @@ let capturesOf(names: List<Stdlib.Option.Option<String>>, m: Stdlib.Regex.Match)
 let matchValue(names: List<Stdlib.Option.Option<String>>, m: Stdlib.Regex.Match): Jq.Value.Value =
   Jq.Value.Value.Object(
     Stdlib.Dict.fromList(
-      [ ("offset", Jq.Value.int(m.range.start))
-        ("length", Jq.Value.int(m.range.end - m.range.start))
+      [ ("offset", Jq.Value.int(m.codepointRange.start))
+        ("length", Jq.Value.int(m.codepointRange.end - m.codepointRange.start))
         ("string", Jq.Value.Value.Text(m.text))
         ("captures", Jq.Value.Value.Array(capturesOf(names, m))) ]))
 

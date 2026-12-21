@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Loads the port's modules from src/ into this checkout's store. Run it after editing src/.
 #
-#   ./reload               every module, twice: the first pass meets references to modules
-#                          that are not loaded yet
-#   ./reload Eval Natives  just these, once. Prelude is builtin.jq
+#   ./reload               the modules whose source changed since they were last loaded
+#   ./reload Eval Natives  just these. Prelude is builtin.jq
+#   ./reload --all         every module, twice: the first pass meets references to modules
+#                          that are not loaded yet. For a new store
 #
 # Exits nonzero if a module fails to load, and prints why.
 set -euo pipefail
@@ -23,37 +24,63 @@ pathlib.Path("src/prelude.dark").write_text(
 PY
 
 all="Value Lexer Parser Natives Extra SpecialMath Modules Check Prelude Eval Cli"
-if [ $# -eq 0 ]; then
+file_of() { echo "src/$(echo "$1" | tr '[:upper:]' '[:lower:]').dark"; }
+
+# What each module's source was when it was last loaded, so that a plain ./reload loads only
+# what changed
+stamps="$STORE_HOME/.jq-reload-stamps"
+mkdir -p "$stamps"
+changed() { [ "$(sha256sum < "$(file_of "$1")")" != "$(cat "$stamps/$1" 2> /dev/null)" ]; }
+
+passes="1"
+if [ "${1:-}" = "--all" ]; then
   names="$all"
+  passes="1 2"
+elif [ $# -eq 0 ]; then
+  names=""
+  for m in $all; do
+    if changed "$m"; then names="$names $m"; fi
+  done
+  if [ -z "$names" ]; then
+    echo "nothing changed since the last reload"
+    exit 0
+  fi
+  # A changed module may call a new fn of one loaded after it: try what failed once more
   passes="1 2"
 else
   names="$*"
-  passes="1"
 fi
 
+asked="$names"
 failed=0
 for pass in $passes; do
   failed=0
+  retry=""
   for m in $names; do
-    file="src/$(echo "$m" | tr '[:upper:]' '[:lower:]').dark"
+    file="$(file_of "$m")"
     if [ ! -f "$file" ]; then
       echo "no module $m (expected $file); the modules are: $all"
       exit 2
     fi
-    if ! out=$(./dark module "/Jq.$m" - < "$file" 2>&1); then
+    if out=$(./dark import - "/Jq.$m" < "$file" 2>&1); then
+      sha256sum < "$file" > "$stamps/$m"
+    else
       failed=1
+      retry="$retry $m"
+      rm -f "$stamps/$m"
       if [ "$pass" = "${passes##* }" ]; then
         echo "Jq.$m failed to load:"
         echo "$out" | tail -20
       fi
     fi
   done
+  # --all loads everything twice; otherwise the second pass is only for what failed
+  if [ "${1:-}" != "--all" ]; then
+    if [ "$failed" = 0 ]; then break; fi
+    names="$retry"
+  fi
 done
-
-# A `val` that failed to evaluate leaves its row behind with no value, and every later start
-# then waits on the store's upgrade lock trying to evaluate it again
-sqlite3 "$STORE_HOME/.darklang/data.db" "DELETE FROM package_values WHERE rt_dval IS NULL
-  AND NOT EXISTS (SELECT 1 FROM locations l WHERE l.item_hash = package_values.hash AND l.live = 1)"
+names="$asked"
 
 if [ "$failed" = 0 ]; then echo "reloaded: $names"; fi
 exit "$failed"

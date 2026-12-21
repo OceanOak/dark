@@ -1,30 +1,34 @@
 #!/usr/bin/env bash
-# The Dark CLI, pointed at this checkout's own store (see _store-home.sh), so
-# `scripts/dev/build` never wipes it and agents never share one.
+# The Dark CLI, pointed at this checkout's own store (see _store-home.sh), so agents never share
+# one. It is the released kind of exe, the one a user runs, never a dev-container build:
+# $JQ_DARK_CLI if set, else the one make-release-cli.sh built, else `darklang` on the PATH.
 # shellcheck source=SCRIPTDIR/_store-home.sh
 source "$(cd "$(dirname "$0")" && pwd)/_store-home.sh"
 
-# Which CLI, fastest first: $JQ_DARK_CLI if set; the Release copy (make-release-cli.sh) while it
-# is at least as new as the Debug build, about twice as fast; the ReadyToRun copy of the Debug
-# CLI when it is current, which starts in 0.3 s instead of 0.65 s; else the Debug CLI itself
-release=/home/dark/app/backend/Build/out/Cli/jq-release/Cli.dll
-debug=/home/dark/app/backend/Build/out/Cli/Debug/net11.0
-if [ -z "${JQ_DARK_CLI:-}" ] && [ -f "$release" ] &&
-  [ -z "$(find "$debug" -maxdepth 1 -name '*.dll' -newer "$release" -print -quit)" ]; then
-  JQ_DARK_CLI="${release%.dll}"
-fi
+built=/home/dark/app/backend/Build/out/Cli/jq-aot/Cli
 if [ -z "${JQ_DARK_CLI:-}" ]; then
-  if fast=$(cd /home/dark/app && scripts/testing/_fast-cli 2> /dev/null); then
-    JQ_DARK_CLI="/home/dark/app/$fast"
+  if [ -x "$built" ]; then
+    JQ_DARK_CLI="$built"
+  elif command -v darklang > /dev/null; then
+    JQ_DARK_CLI=darklang
   else
-    JQ_DARK_CLI=/home/dark/app/backend/Build/out/Cli/Debug/net11.0/Cli
+    echo "no Dark exe: run make-release-cli.sh, or set JQ_DARK_CLI" >&2
+    exit 127
   fi
 fi
 
-# Dark strips colour escapes from output that goes to a pipe unless CLICOLOR_FORCE is set; jq
-# must write what the program says (-C colours, raw strings), so a jq run always forces it
-if [ "${1:-}" = "run" ]; then export CLICOLOR_FORCE=1; fi
+# A jq run stops after JQ_DARK_TIMEOUT seconds (10 unless set, 0 for no limit), so that slow
+# code costs seconds and not minutes. run-tests.py turns this off and keeps its own limit.
+limit="${JQ_DARK_TIMEOUT:-10}"
 
-# --no-trace: the dev container turns tracing on, which made every jq run write a trace to the
-# store: slower, and a `./reload` during a test run failed with "database is locked"
+# --no-trace: with tracing on, every jq run writes a trace to the store, which is slower, and a
+# `./reload` during a test run fails with "database is locked"
+if [ "${1:-}" = "run" ] && [ "$limit" != 0 ]; then
+  HOME="$STORE_HOME" timeout "$limit" "$JQ_DARK_CLI" --no-trace "$@"
+  code=$?
+  if [ "$code" -eq 124 ]; then
+    echo "jq-dark: stopped after $limit s. To see how the time grows, use smaller inputs: n=200, 400 and 800 show the same curve in seconds. Only if a run must take longer: JQ_DARK_TIMEOUT=60 ./dark run ..." >&2
+  fi
+  exit "$code"
+fi
 HOME="$STORE_HOME" exec "$JQ_DARK_CLI" --no-trace "$@"

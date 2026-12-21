@@ -322,9 +322,16 @@ let goQuote(s: String): String =
   "\"" + Stdlib.String.join(pieces, "") + "\""
 
 
+/// A character a JSON string cannot hold as it is
+val needsEscape: Stdlib.Regex.Regex = Stdlib.Regex.ofPattern("[\\x00-\\x1f\"\\\\\\x7f]")
+
+
 let quote(s: String): String =
-  let pieces = Stdlib.List.map(Stdlib.String.toList(s), fun c -> escapeChar(c))
-  "\"" + Stdlib.String.join(pieces, "") + "\""
+  match Stdlib.Regex.findMatch(s, needsEscape) with
+  | Ok(None) -> "\"" + s + "\""
+  | _ ->
+    let pieces = Stdlib.List.map(Stdlib.String.toList(s), fun c -> escapeChar(c))
+    "\"" + Stdlib.String.join(pieces, "") + "\""
 
 
 /// Compact JSON, keys sorted, no spaces
@@ -403,7 +410,9 @@ let isSpace(c: Char): Bool =
 
 let skipSpace(cs: List<Char>): List<Char> =
   match cs with
-  | [c, ...rest] when isSpace(c) -> skipSpace(rest)
+  | [' ', ...rest] -> skipSpace(rest)
+  | ['\n', ...rest] -> skipSpace(rest)
+  | [c, ...rest] when c == '\t' || c == '\r' || Stdlib.String.fromChar(c) == "\r\n" -> skipSpace(rest)
   | _ -> cs
 
 
@@ -444,6 +453,17 @@ let takeNumber(cs: List<Char>, acc: List<Char>): (String * List<Char>) =
   match cs with
   | [c, ...rest] when isNumberChar(c) -> takeNumber(rest, [c, ...acc])
   | _ -> (Stdlib.String.fromList(Stdlib.List.reverse(acc)), cs)
+
+
+/// <param text> as an Int64 when it is a whole number that prints back exactly as written:
+/// digits only, no leading zero, no "-0", and short enough not to overflow
+let plainInt(text: String): Stdlib.Option.Option<Int64> =
+  if Stdlib.String.length(text) > 18 || Stdlib.String.startsWith(text, "0") && text != "0" || Stdlib.String.startsWith(text, "-0") then
+    Option.None
+  else
+    match Stdlib.Int64.parse(text) with
+    | Ok(i) -> Option.Some(i)
+    | Error(_) -> Option.None
 
 
 /// JSON's number grammar: -? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?
@@ -528,27 +548,32 @@ let readUnicodeEscape(cs: List<Char>): Option<(String * List<Char>)> =
 
 
 /// The body of a JSON string after its opening quote: the text and what follows the
-/// closing quote. <param acc> holds the pieces so far, reversed.
-let readString(cs: List<Char>, acc: List<String>): Option<(String * List<Char>)> =
+/// closing quote. <param acc> holds the characters so far, reversed.
+let readString(cs: List<Char>, acc: List<Char>): Option<(String * List<Char>)> =
   match cs with
   | [] -> Option.None
-  | ['"', ...rest] -> Option.Some((Stdlib.String.join(Stdlib.List.reverse(acc), ""), rest))
+  | ['"', ...rest] -> Option.Some((Stdlib.String.fromList(Stdlib.List.reverse(acc)), rest))
   | ['\\', e, ...rest] ->
     match e with
-    | '"' -> readString(rest, ["\"", ...acc])
-    | '\\' -> readString(rest, ["\\", ...acc])
-    | '/' -> readString(rest, ["/", ...acc])
-    | 'b' -> readString(rest, [codepointText(8), ...acc])
-    | 'f' -> readString(rest, [codepointText(12), ...acc])
-    | 'n' -> readString(rest, ["\n", ...acc])
-    | 'r' -> readString(rest, ["\r", ...acc])
-    | 't' -> readString(rest, ["\t", ...acc])
+    | '"' -> readString(rest, ['"', ...acc])
+    | '\\' -> readString(rest, ['\\', ...acc])
+    | '/' -> readString(rest, ['/', ...acc])
+    | 'b' -> readString(rest, pushText(codepointText(8), acc))
+    | 'f' -> readString(rest, pushText(codepointText(12), acc))
+    | 'n' -> readString(rest, ['\n', ...acc])
+    | 'r' -> readString(rest, ['\r', ...acc])
+    | 't' -> readString(rest, ['\t', ...acc])
     | 'u' ->
       match readUnicodeEscape(rest) with
-      | Some((text, after)) -> readString(after, [text, ...acc])
+      | Some((text, after)) -> readString(after, pushText(text, acc))
       | None -> Option.None
     | _ -> Option.None
-  | [c, ...rest] -> readString(rest, [Stdlib.String.fromChar(c), ...acc])
+  | [c, ...rest] -> readString(rest, [c, ...acc])
+
+
+/// <param acc>, a reversed list of characters, with those of <param text> added
+let pushText(text: String, acc: List<Char>): List<Char> =
+  Stdlib.List.fold(Stdlib.String.toList(text), acc, fun (soFar, c) -> [c, ...soFar])
 
 
 let startsWithWord(cs: List<Char>, word: String): Option<List<Char>> =
@@ -574,6 +599,9 @@ let parseValue(input: List<Char>): ParseResult =
   | [c, ...rest] ->
     if Stdlib.Char.isDigit(c) || c == '-' then
       let (text, after) = takeNumber(cs, [])
+      match plainInt(text) with
+      | Some(i) -> ParseResult.Parsed(Value.Number(Num.Int(i)), after)
+      | None ->
       // Kept as written; checked here so a bad one fails where it is read
       if validJsonNumber(text) then ParseResult.Parsed(Value.Number(Num.Raw(text)), after)
       else ParseResult.ParseFailed($"invalid number literal {text}", Stdlib.List.length(cs))

@@ -9,43 +9,52 @@ it needs: `math-fns`, `interpreter-perf` and `datetime-parse-with`.
 
 ## Setup
 
-    ./rebuild-store.sh          # this checkout's store, ~1 min; again after any rebuild of dark
-    ./make-release-cli.sh       # a Release CLI, about twice as fast; again after any rebuild
+    ./make-release-cli.sh       # the fast CLI, ~2 min; again after any rebuild of dark
+    ./rebuild-store.sh          # this checkout's store, ~20 s; again after any rebuild of dark
     jq-dark/new-agent.sh alice  # an agent's own worktree (branch agent/alice) and store
 
-`./dark` picks the fastest current CLI: the Release copy, then a ReadyToRun copy of the Debug
-CLI, then the Debug CLI. It runs with tracing off: the dev container turns it on, and every
-run then wrote to the store.
+`./dark` is the Dark exe a user would run (compiled ahead of time; a jq run takes about 25 ms),
+never a dev-container build, and the store is the one that exe makes for itself. Until the three
+fixes are released, the exe is built from this branch by `make-release-cli.sh`. It runs with
+`--no-trace`: this container's environment turns tracing on, and every run then wrote to the
+store.
 
 Each checkout has its own store, named in `.store` (default `/home/dark/.jq-dark-home`), on the
 container's own disk: `/home/dark/app` is shared from the host, and parallel runs corrupted a
 store there twice.
 
-## Status, 2026-11-25
+## Status, 2026-12-07
 
-880/884 run tests pass (99.5%); 24 YAML tests are skipped. The quick suite takes about 30 s
-and leaves out 11 slow tests; `--all` runs them too, in about 50 s on the Release CLI. Left:
+893/897 run tests pass (99.6%); 24 YAML tests are skipped. The quick suite takes about 1 s
+and runs 13 slow tests at a small size; `--all` runs them at full size, in about 12 s. Left:
 - `path($x.[0])` on a slice: gojq keeps a slice on the path while it shares the input's memory,
   and Dark values have no identity
 - `strptime`'s `%c`: `DateTime.parseWith` reads numeric directives only
 - a JSON error message shaped by gojq's 512-byte read buffer
 - `ltrimstr` on text holding U+2000: Dark strings are always NFC, which turns it into U+2002
-- not ported: YAML input and output, `--seq`, `--stream-errors`
+- not ported: YAML input and output. gojq uses a Go library for YAML and Dark has none
 
 gojq's YAML fixtures (`testdata/[1-4].yaml`) are left out: they are malformed on purpose and fail
 the repo's yamllint step.
 
 ## Dark problems found along the way
 
-- Fixed on `interpreter-perf`: deep recursion through callbacks slowed down with depth (a stack
-  walk per callback check, and permission restrictions copied at every level).
-- A `val` that fails to evaluate during `dark module` is reported as not saved, but its row stays
-  with no value, and every later start waits on the store's upgrade lock. `./reload` deletes
-  such rows.
-- A line starting with `-` parses as a new statement, with errors that never mention the minus.
-- Package reload accepts duplicate declarations that `dark module` rejects.
-- Strings are NFC-normalized when joined, yet `String.fromChar` of one codepoint is not.
-- Output to a pipe loses its escape sequences unless `CLICOLOR_FORCE` is set; `./dark` sets it.
-- The SQLite store corrupted twice under parallel runs on the host-shared folder.
-- `eval` in the dev store is denied stdin, though `docs for-ai` says stdin needs no permission.
-- `dark format` writes floats with negative exponents in full: `5e-324` becomes 324 digits.
+Fixed in Dark since:
+
+- Deep recursion through callbacks slowed down with depth (#7002).
+- A `val` that failed to evaluate left a row with no value behind, and every later start tried
+  it again (#7035).
+- A package reload accepted a name declared twice (#7037).
+- `Char.fromCodepoint` returned a Char that was not NFC, unlike every String (#7040).
+- `dark format` wrote small floats out in full: `5e-324` became 324 digits (#7036).
+- An empty regex pattern failed on text with an emoji (#7041).
+
+Open:
+
+- Output to a pipe loses its colour codes. The port prints with `Stdlib.printAsWritten` (#7044).
+- A regex match's `range` counts characters, so it can be wider than the match. The port reads
+  `codepointRange` (#7045).
+- Every String is NFC, so text cannot pass through unchanged: `ltrim` fails its test on U+2000.
+
+Not Dark's: the SQLite store corrupted twice under parallel runs on the host-shared folder, so
+each checkout keeps its store on the container's own disk.

@@ -227,6 +227,18 @@ let deepMerge(a: Dict<String, Jq.Value.Value>, b: Dict<String, Jq.Value.Value>):
 
 /// + - * on two numbers: exact for whole numbers, however large, Float64 otherwise
 let arith(op: String, a: Jq.Value.Num, b: Jq.Value.Num): NativeResult =
+  match (a, b) with
+  // two Ints small enough that the result cannot overflow: no need to go through BigInt
+  | (Int(x), Int(y)) when x > -2147483648 && x < 2147483648 && y > -2147483648 && y < 2147483648 ->
+    match op with
+    | "+" -> intResult(x + y)
+    | "-" -> intResult(x - y)
+    | _ -> intResult(x * y)
+  | _ -> arithExact(op, a, b)
+
+
+/// <fn arith> for any two numbers: exact through BigInt for whole numbers, else in floating point
+let arithExact(op: String, a: Jq.Value.Num, b: Jq.Value.Num): NativeResult =
   match (Jq.Value.toBig(a), Jq.Value.toBig(b)) with
   | (Some(x), Some(y)) ->
     match op with
@@ -360,6 +372,11 @@ let codepoints(s: String): List<Int64> =
     match Stdlib.Char.toCodepoint(c) with
     | Some(cp) -> [Stdlib.UInt32.toInt64(cp)]
     | None -> utf8Codepoints(Stdlib.String.fromChar(c))))
+
+
+/// How many codepoints <param s> has, which is its length to jq
+let codepointCount(s: String): Int64 =
+  Stdlib.String.codepointLength(s)
 
 
 /// Codepoints of <param s> read from its UTF-8 bytes
@@ -706,12 +723,19 @@ let slice(v: Jq.Value.Value, start: Jq.Value.Value, finish: Jq.Value.Value): Nat
     | Ok((s, e)) -> ok(Jq.Value.Value.Array(Stdlib.List.take(Stdlib.List.drop(items, s), e - s)))
     | Error(err) -> Result.Error(err)
   | Text(str) ->
-    let cps = codepoints(str)
-    match sliceBoundsOf("a string", Stdlib.List.length(cps), start, finish) with
-    | Ok((s, e)) ->
-      let piece = Stdlib.List.take(Stdlib.List.drop(cps, s), e - s)
-      text(Stdlib.String.join(Stdlib.List.map(piece, fun c -> Jq.Value.codepointText(c)), ""))
-    | Error(err) -> Result.Error(err)
+    let chars = Stdlib.String.length(str)
+    if codepointCount(str) == chars then
+      // every Char is one codepoint, so jq's positions are Dark's
+      match sliceBoundsOf("a string", chars, start, finish) with
+      | Ok((s, e)) -> text(Stdlib.String.slice(str, s, (if e < s then s else e)) |> Builtin.unwrap)
+      | Error(err) -> Result.Error(err)
+    else
+      let cps = codepoints(str)
+      match sliceBoundsOf("a string", Stdlib.List.length(cps), start, finish) with
+      | Ok((s, e)) ->
+        let piece = Stdlib.List.take(Stdlib.List.drop(cps, s), e - s)
+        text(Stdlib.String.join(Stdlib.List.map(piece, fun c -> Jq.Value.codepointText(c)), ""))
+      | Error(err) -> Result.Error(err)
   | _ -> fail("cannot slice: " + Jq.Value.typePreview(v))
 
 
@@ -770,6 +794,23 @@ let setIndex(
         ok(Jq.Value.Value.Array([...items, ...Stdlib.List.repeat(at - len, Jq.Value.Value.Null), updated]))
 
 
+/// items[s:e]. A short slice of a long list is read element by element, O(log n) each;
+/// dropping and taking walk the whole list
+let sublist(items: List<Jq.Value.Value>, s: Int64, e: Int64): List<Jq.Value.Value> =
+  if e <= s then []
+  else if e - s <= 16 then
+    Stdlib.List.range(s, e - 1) |> Stdlib.List.filterMap(fun i -> Stdlib.List.getAt(items, i))
+  else Stdlib.List.take(Stdlib.List.drop(items, s), e - s)
+
+
+/// <param items> with the elements from <param s> on replaced by <param replacement>, one by one
+/// (O(log n) each), for a replacement as long as what it replaces
+let writeBack(items: List<Jq.Value.Value>, s: Int64, replacement: List<Jq.Value.Value>): List<Jq.Value.Value> =
+  Stdlib.List.fold(Stdlib.List.indexedMap(replacement, fun (i, x) -> (i, x)), items, fun (acc, pair) ->
+    let (i, x) = pair
+    Stdlib.List.setAt(acc, s + i, x) |> Stdlib.Result.withDefault(acc))
+
+
 let setSlice(
   items: List<Jq.Value.Value>,
   bounds: Dict<String, Jq.Value.Value>,
@@ -784,9 +825,13 @@ let setSlice(
     match sliceBounds(Stdlib.List.length(items), start, finish) with
     | Error(e) -> Result.Error(e)
     | Ok((s, e)) ->
-      let current = Jq.Value.Value.Array(Stdlib.List.take(Stdlib.List.drop(items, s), e - s))
+      let current = Jq.Value.Value.Array(sublist(items, s, e))
       match setpath(current, rest, newValue) with
       | Error(err) -> Result.Error(err)
+      // a replacement of the same length is written in place, so that assigning to many short
+      // slices of a large array is not quadratic
+      | Ok(Array(replacement)) when Stdlib.List.length(replacement) == e - s && e - s <= 16 ->
+        ok(Jq.Value.Value.Array(writeBack(items, s, replacement)))
       | Ok(Array(replacement)) ->
         ok(Jq.Value.Value.Array(Stdlib.List.flatten([ Stdlib.List.take(items, s), replacement, Stdlib.List.drop(items, e) ])))
       | Ok(other) -> fail("expected an array but got: " + Jq.Value.typePreview(other))
@@ -862,19 +907,15 @@ let markSlice(items: List<Jq.Value.Value>, bounds: Dict<String, Jq.Value.Value>,
     | Ok((s, e)) ->
       if s == e then ok(Jq.Value.Value.Array(items))
       else
-        let middle = Stdlib.List.take(Stdlib.List.drop(items, s), e - s)
-        // written back element by element (O(log n) each) when the slice keeps its length,
-        // so deleting many one-element slices of a large array is not quadratic
-        let writeBack = fun replacement ->
-          Stdlib.List.fold(Stdlib.List.indexedMap(replacement, fun (i, x) -> (i, x)), items, fun (acc, pair) ->
-            let (i, x) = pair
-            Stdlib.List.setAt(acc, s + i, x) |> Stdlib.Result.withDefault(acc))
+        let middle = sublist(items, s, e)
+        // written back in place when the slice keeps its length, so that deleting many
+        // one-element slices of a large array is not quadratic
         match markDeleted(Jq.Value.Value.Array(middle), rest) with
         | Error(err) -> Result.Error(err)
-        | Ok(Array(u)) when Stdlib.List.length(u) == e - s -> ok(Jq.Value.Value.Array(writeBack(u)))
+        | Ok(Array(u)) when Stdlib.List.length(u) == e - s -> ok(Jq.Value.Value.Array(writeBack(items, s, u)))
         | Ok(Array(u)) ->
           ok(Jq.Value.Value.Array([...Stdlib.List.take(items, s), ...u, ...Stdlib.List.drop(items, e)]))
-        | Ok(u) when isDeleted(u) -> ok(Jq.Value.Value.Array(writeBack(Stdlib.List.repeat(e - s, u))))
+        | Ok(u) when isDeleted(u) -> ok(Jq.Value.Value.Array(writeBack(items, s, Stdlib.List.repeat(e - s, u))))
         | Ok(u) -> fail("expected an array but got: " + Jq.Value.typePreview(u))
 
 
@@ -921,7 +962,7 @@ let lengthOf(v: Jq.Value.Value): NativeResult =
   | Null -> intResult(0)
   | Boolean(_) -> cannotApply("length", v)
   | Number(n) -> absolute(n)
-  | Text(s) -> intResult(Stdlib.List.length(codepoints(s)))
+  | Text(s) -> intResult(codepointCount(s))
   | Array(items) -> intResult(Stdlib.List.length(items))
   | Object(d) -> intResult(Stdlib.Dict.size(d))
 

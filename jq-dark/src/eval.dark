@@ -29,6 +29,10 @@ type Stream =
   /// Dark has no mutable state, so what `input` consumes is kept by the reader, and every
   /// combinator passes this through
   | Ask(Question, Answer -> Stream)
+  /// A stream not worked out yet: the body of a jq function about to run. Whoever reads the
+  /// stream runs it (see `force`). Without this, each jq call would sit on top of the one that
+  /// made it, and a jq function that calls itself 100,000 times would run out of room
+  | Later(Unit -> Stream)
 
 
 /// What a stream can ask its reader
@@ -91,7 +95,7 @@ let nativeError(e: Jq.Value.Value): Signal =
 
 
 let append(s: Stream, next: Unit -> Stream): Stream =
-  match s with
+  match force(s) with
   | Done -> next(())
   | Failed(_) -> s
   | Yield(o, rest) -> Stream.Yield(o, fun _ -> append(rest(()), next))
@@ -99,8 +103,15 @@ let append(s: Stream, next: Unit -> Stream): Stream =
   | Ask(q, k) -> Stream.Ask(q, fun v -> append(k(v), next))
 
 
-let flatMap(s: Stream, f: Out -> Stream): Stream =
+/// <param s> worked out as far as its first step
+let force(s: Stream): Stream =
   match s with
+  | Later(run) -> force(run(()))
+  | _ -> s
+
+
+let flatMap(s: Stream, f: Out -> Stream): Stream =
+  match force(s) with
   | Done -> Stream.Done
   | Failed(_) -> s
   | Yield(o, rest) -> append(f(o), fun _ -> flatMap(rest(()), f))
@@ -110,7 +121,7 @@ let flatMap(s: Stream, f: Out -> Stream): Stream =
 
 /// Every output of <param s>, handed to <param k>; waits for input as <param s> does
 let collectThen(s: Stream, acc: List<Out>, k: Result<List<Out>, Signal> -> Stream): Stream =
-  match s with
+  match force(s) with
   | Done -> k(Result.Ok(Stdlib.List.reverse(acc)))
   | Failed(signal) -> k(Result.Error(signal))
   | Yield(o, rest) -> collectThen(rest(()), [o, ...acc], k)
@@ -120,7 +131,7 @@ let collectThen(s: Stream, acc: List<Out>, k: Result<List<Out>, Signal> -> Strea
 
 /// The last output of <param s> (None if there is none), handed to <param k>
 let lastThen(s: Stream, last: Stdlib.Option.Option<Out>, k: Result<Stdlib.Option.Option<Out>, Signal> -> Stream): Stream =
-  match s with
+  match force(s) with
   | Done -> k(Result.Ok(last))
   | Failed(signal) -> k(Result.Error(signal))
   | Yield(o, rest) -> lastThen(rest(()), Option.Some(o), k)
@@ -142,7 +153,7 @@ let fromList(outs: List<Out>): Stream =
 
 /// Every output, or the signal that stopped the stream
 let collect(s: Stream, acc: List<Out>): Result<List<Out>, Signal> =
-  match s with
+  match force(s) with
   | Done -> Result.Ok(Stdlib.List.reverse(acc))
   | Failed(signal) -> Result.Error(signal)
   | Yield(o, rest) -> collect(rest(()), [o, ...acc])
@@ -156,7 +167,7 @@ let collectValues(s: Stream): Result<List<Jq.Value.Value>, Signal> =
 
 /// The last output, or None for an empty stream
 let lastOf(s: Stream, last: Stdlib.Option.Option<Out>): Result<Stdlib.Option.Option<Out>, Signal> =
-  match s with
+  match force(s) with
   | Done -> Result.Ok(last)
   | Failed(signal) -> Result.Error(signal)
   | Yield(o, rest) -> lastOf(rest(()), Option.Some(o))
@@ -166,7 +177,7 @@ let lastOf(s: Stream, last: Stdlib.Option.Option<Out>): Result<Stdlib.Option.Opt
 
 /// The first output, without running the rest of the stream
 let firstOf(s: Stream): Result<Stdlib.Option.Option<Out>, Signal> =
-  match s with
+  match force(s) with
   | Done -> Result.Ok(Option.None)
   | Failed(signal) -> Result.Error(signal)
   | Yield(o, _) -> Result.Ok(Option.Some(o))
@@ -180,8 +191,58 @@ let fromNative(r: Jq.Natives.NativeResult, path: Stdlib.Option.Option<List<Jq.Va
   | Error(e) -> Stream.Failed(nativeError(e))
 
 
+/// The one value of a simple expression on <param v>: fields of the input, literals,
+/// variables, and operators over those. None for anything else, and for anything that fails,
+/// which the full evaluator then runs and reports. Saves building a stream per step.
+let quick(ast: Jq.Parser.Ast, env: Env, v: Jq.Value.Value): Stdlib.Option.Option<Jq.Value.Value> =
+  match ast with
+  | Identity -> Option.Some(v)
+  | Literal(x) -> Option.Some(x)
+  | Var(name) -> Stdlib.Dict.get(env.vars, name)
+  | Field(target, name) ->
+    match quick(target, env, v) with
+    | Some(inner) ->
+      match Jq.Natives.index(inner, Jq.Value.Value.Text(name)) with
+      | Ok(found) -> Option.Some(found)
+      | Error(_) -> Option.None
+    | None -> Option.None
+  | Binary(op, left, right) ->
+    match quick(right, env, v) with
+    | Some(r) ->
+      match quick(left, env, v) with
+      | Some(l) ->
+        match Jq.Natives.binop(op, l, r) with
+        | Ok(result) -> Option.Some(result)
+        | Error(_) -> Option.None
+      | None -> Option.None
+    | None -> Option.None
+  | And(left, right) ->
+    match quick(left, env, v) with
+    | Some(l) ->
+      if Jq.Value.truthy(l) then
+        match quick(right, env, v) with
+        | Some(r) -> Option.Some(Jq.Value.Value.Boolean(Jq.Value.truthy(r)))
+        | None -> Option.None
+      else
+        Option.Some(Jq.Value.Value.Boolean(false))
+    | None -> Option.None
+  | Or(left, right) ->
+    match quick(left, env, v) with
+    | Some(l) ->
+      if Jq.Value.truthy(l) then
+        Option.Some(Jq.Value.Value.Boolean(true))
+      else
+        match quick(right, env, v) with
+        | Some(r) -> Option.Some(Jq.Value.Value.Boolean(Jq.Value.truthy(r)))
+        | None -> Option.None
+    | None -> Option.None
+  | _ -> Option.None
+
+
 let extendPath(path: Stdlib.Option.Option<List<Jq.Value.Value>>, key: Jq.Value.Value): Stdlib.Option.Option<List<Jq.Value.Value>> =
-  Stdlib.Option.map(path, fun p -> [key, ...p])
+  match path with
+  | None -> Option.None
+  | Some(p) -> Option.Some([key, ...p])
 
 
 /// Every combination of one output from each filter, the first varying fastest, as gojq
@@ -239,10 +300,16 @@ let eval(ast: Jq.Parser.Ast, env: Env, input: Out): Stream =
   | Pipe(left, right) -> flatMap(eval(left, env, input), fun o -> eval(right, env, o))
   | Comma(left, right) -> append(eval(left, env, input), fun _ -> eval(right, env, input))
   | Binary(op, left, right) ->
+    match quick(ast, env, input.value) with
+    | Some(v) -> oneValue(v)
+    | None ->
     flatMap(eval(right, env, plain(input.value)), fun r ->
       flatMap(eval(left, env, plain(input.value)), fun l ->
         fromNative(Jq.Natives.binop(op, l.value, r.value), Option.None)))
   | And(left, right) ->
+    match quick(ast, env, input.value) with
+    | Some(v) -> oneValue(v)
+    | None ->
     flatMap(eval(left, env, plain(input.value)), fun l ->
       if Jq.Value.truthy(l.value) then
         flatMap(eval(right, env, plain(input.value)), fun r ->
@@ -250,6 +317,9 @@ let eval(ast: Jq.Parser.Ast, env: Env, input: Out): Stream =
       else
         oneValue(Jq.Value.Value.Boolean(false)))
   | Or(left, right) ->
+    match quick(ast, env, input.value) with
+    | Some(v) -> oneValue(v)
+    | None ->
     flatMap(eval(left, env, plain(input.value)), fun l ->
       if Jq.Value.truthy(l.value) then
         oneValue(Jq.Value.Value.Boolean(true))
@@ -259,7 +329,11 @@ let eval(ast: Jq.Parser.Ast, env: Env, input: Out): Stream =
   | Alternative(left, right) -> alternative(eval(left, env, input), false, fun _ -> eval(right, env, input))
   | Update(op, lhs, rhs) -> update(op, lhs, rhs, env, input)
   | If(cond, thenBranch, elseBranch) ->
-    flatMap(eval(cond, env, plain(input.value)), fun c ->
+    let condition =
+      match quick(cond, env, input.value) with
+      | Some(v) -> oneValue(v)
+      | None -> eval(cond, env, plain(input.value))
+    flatMap(condition, fun c ->
       if Jq.Value.truthy(c.value) then eval(thenBranch, env, input)
       else
         match elseBranch with
@@ -330,17 +404,24 @@ let iterate(o: Out, tracked: Bool): Stream =
   | Array(_) when lostPath(o, tracked) -> raise("invalid path on iterating against: " + Jq.Value.typePreview(o.value))
   | Object(_) when lostPath(o, tracked) -> raise("invalid path on iterating against: " + Jq.Value.typePreview(o.value))
   | Array(items) ->
-    fromList(Stdlib.List.indexedMap(items, fun (i, item) ->
-      Out { value = item, path = extendPath(o.path, Jq.Value.int(i)) }))
+    match o.path with
+    // no path to keep: the items as they are, without numbering them
+    | None -> fromList(Stdlib.List.map(items, fun item -> Out { value = item, path = Option.None }))
+    | Some(_) ->
+      fromList(Stdlib.List.indexedMap(items, fun (i, item) ->
+        Out { value = item, path = extendPath(o.path, Jq.Value.int(i)) }))
   | Object(d) ->
-    fromList(Stdlib.List.map(Stdlib.Dict.toList(d), fun ((k, item)) ->
-      Out { value = item, path = extendPath(o.path, Jq.Value.Value.Text(k)) }))
+    match o.path with
+    | None -> fromList(Stdlib.List.map(Stdlib.Dict.values(d), fun item -> Out { value = item, path = Option.None }))
+    | Some(_) ->
+      fromList(Stdlib.List.map(Stdlib.Dict.toList(d), fun ((k, item)) ->
+        Out { value = item, path = extendPath(o.path, Jq.Value.Value.Text(k)) }))
   | v -> raise("cannot iterate over: " + Jq.Value.typePreview(v))
 
 
 /// try's body: an error ends the stream (and runs the handler); break and halt pass on
 let catchErrors(s: Stream, handler: Stdlib.Option.Option<Jq.Parser.Ast>, env: Env): Stream =
-  match s with
+  match force(s) with
   | Done -> s
   | Last(_) -> s
   | Yield(o, rest) -> Stream.Yield(o, fun _ -> catchErrors(rest(()), handler, env))
@@ -357,7 +438,7 @@ let catchErrors(s: Stream, handler: Stdlib.Option.Option<Jq.Parser.Ast>, env: En
 
 
 let catchBreak(s: Stream, id: Int64): Stream =
-  match s with
+  match force(s) with
   | Yield(o, rest) -> Stream.Yield(o, fun _ -> catchBreak(rest(()), id))
   | Last(_) -> s
   | Ask(q, k) -> Stream.Ask(q, fun v -> catchBreak(k(v), id))
@@ -367,7 +448,7 @@ let catchBreak(s: Stream, id: Int64): Stream =
 
 /// `a // b`: the truthy outputs of a, errors in a ignored, or b when there are none
 let alternative(s: Stream, found: Bool, otherwise: Unit -> Stream): Stream =
-  match s with
+  match force(s) with
   | Yield(o, rest) ->
     if Jq.Value.truthy(o.value) then
       Stream.Yield(o, fun _ -> alternative(rest(()), true, otherwise))
@@ -532,7 +613,7 @@ let reduce(
   env: Env,
   acc: Jq.Value.Value)
   : Stream =
-  match source with
+  match force(source) with
   | Done -> oneValue(acc)
   | Failed(_) -> source
   | Ask(q, k) -> Stream.Ask(q, fun v -> reduce(k(v), patterns, step, env, acc))
@@ -596,7 +677,7 @@ let foreach(
   env: Env,
   acc: Jq.Value.Value)
   : Stream =
-  match source with
+  match force(source) with
   | Done -> Stream.Done
   | Failed(_) -> source
   | Ask(q, k) -> Stream.Ask(q, fun v -> foreach(k(v), patterns, step, extract, env, acc))
@@ -671,7 +752,7 @@ let foreachStates(
   emit: Jq.Value.Value -> Stream,
   next: Jq.Value.Value -> Stream)
   : Stream =
-  match states with
+  match force(states) with
   | Done -> next(last)
   | Failed(_) -> states
   | Yield(o, rest) -> append(emit(o.value), fun _ -> foreachStates(rest(()), o.value, emit, next))
@@ -754,7 +835,7 @@ let bindAlternatives(
 
 
 let orNext(s: Stream, next: Unit -> Stream): Stream =
-  match s with
+  match force(s) with
   | Yield(o, rest) -> Stream.Yield(o, fun _ -> orNext(rest(()), next))
   | Last(_) -> s
   | Ask(q, k) -> Stream.Ask(q, fun v -> orNext(k(v), next))
@@ -767,11 +848,30 @@ let orNext(s: Stream, next: Unit -> Stream): Stream =
 // Calls
 
 let callFn(name: String, args: List<Jq.Parser.Ast>, env: Env, input: Out): Stream =
-  let key = name + "/" + Stdlib.display(Stdlib.List.length(args))
+  let key =
+    match args with
+    | [] -> name + "/0"
+    | [_] -> name + "/1"
+    | _ -> name + "/" + Stdlib.display(Stdlib.List.length(args))
   match Stdlib.Dict.get(env.fns, key) with
   | Some(closure) -> invoke(closure, args, env, input)
   | None ->
     match Stdlib.Dict.get(env.library, key) with
+    // the two hottest library functions, run as their definitions read without a call:
+    // `if f then . else empty end` and `[.[] | f]`
+    | Some(_) when key == "select/1" ->
+      match args with
+      | [f] ->
+        match quick(f, env, input.value) with
+        | Some(c) -> if Jq.Value.truthy(c) then one(input) else Stream.Done
+        | None ->
+          flatMap(eval(f, env, plain(input.value)), fun c ->
+            if Jq.Value.truthy(c.value) then one(input) else Stream.Done)
+      | _ -> Stream.Done
+    | Some(_) when key == "map/1" ->
+      match args with
+      | [f] -> eval(Jq.Parser.Ast.ArrayOf(Jq.Parser.Ast.Pipe(Jq.Parser.Ast.Iterate(Jq.Parser.Ast.Identity), f)), env, input)
+      | _ -> Stream.Done
     | Some(d) ->
       let libraryEnv =
         Env { vars = Dict {}, fns = Dict {}, labels = Dict {}, inputs = env.inputs, filename = env.filename, library = env.library }
@@ -781,14 +881,15 @@ let callFn(name: String, args: List<Jq.Parser.Ast>, env: Env, input: Out): Strea
 
 
 let invoke(closure: Closure, args: List<Jq.Parser.Ast>, caller: Env, input: Out): Stream =
-  let key = closure.name + "/" + Stdlib.display(Stdlib.List.length(closure.params))
   let self =
     if closure.recursive then
+      let key = closure.name + "/" + Stdlib.display(Stdlib.List.length(closure.params))
       { closure.env with fns = Stdlib.Dict.set(closure.env.fns, key, closure), inputs = caller.inputs }
     else
       { closure.env with inputs = caller.inputs }
   bindParams(Stdlib.List.zipShortest(closure.params, args), caller, input, self, fun bodyEnv ->
-    eval(closure.body, bodyEnv, input))
+    if closure.recursive then Stream.Later(fun _ -> eval(closure.body, bodyEnv, input))
+    else eval(closure.body, bodyEnv, input))
 
 
 /// Filter parameters become closures over the caller; value parameters ($x) are run
@@ -930,12 +1031,29 @@ let allInputs(): Stream =
 
 
 let range(from: Jq.Value.Value, upto: Jq.Value.Value, by: Jq.Value.Value): Stream =
+  match (from, upto, by) with
+  // the usual case, whole numbers that cannot overflow: count without comparing as values
+  | (Number(Int(a)), Number(Int(b)), Number(Int(step))) when
+    a > -4611686018427387904 && a < 4611686018427387904 && b > -4611686018427387904 && b < 4611686018427387904
+    && step > -2147483648 && step < 2147483648 ->
+    rangeInts(a, b, step)
+  | _ -> rangeValues(from, upto, by)
+
+
+let rangeInts(from: Int64, upto: Int64, by: Int64): Stream =
+  if (by > 0 && from < upto) || (by < 0 && from > upto) then
+    Stream.Yield(plain(Jq.Value.int(from)), fun _ -> rangeInts(from + by, upto, by))
+  else
+    Stream.Done
+
+
+let rangeValues(from: Jq.Value.Value, upto: Jq.Value.Value, by: Jq.Value.Value): Stream =
   let zero = Jq.Value.int(0)
   let ascending = Jq.Value.compare(by, zero) > 0
   let descending = Jq.Value.compare(by, zero) < 0
   if (ascending && Jq.Value.compare(from, upto) < 0) || (descending && Jq.Value.compare(from, upto) > 0) then
     match Jq.Natives.binop("+", from, by) with
-    | Ok(next) -> Stream.Yield(plain(from), fun _ -> range(next, upto, by))
+    | Ok(next) -> Stream.Yield(plain(from), fun _ -> rangeValues(next, upto, by))
     | Error(e) -> Stream.Failed(nativeError(e))
   else
     Stream.Done
