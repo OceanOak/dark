@@ -1,0 +1,273 @@
+PORTING JQ TO DARK, AND WHAT WE LEARNED
+========================================
+Written 7 December 2026. Covers 23 November to 30 November.
+
+
+THE SHORT VERSION
+-----------------
+
+We ported gojq (a Go implementation of jq) to Dark, then asked the same AI
+agent to fix the same jq bugs in both versions and compared.
+
+  - The port works. It passes 893 of the 897 gojq tests it was run on.
+    Of the 4 that fail, 3 come from things Dark doesn't do, and 1 is a
+    quirk of Go that the port doesn't copy (details in Part 1).
+    Another 24 tests were not run: they all need YAML input or output,
+    which the port doesn't have.
+  - Fixing a bug in the Dark version now takes about as long as in Go.
+    At the start it took three to nine times longer.
+  - Dark costs about 13% more tokens per fix.
+  - The port runs 40 to 60 times slower than gojq.
+  - Along the way we found and fixed about a dozen problems in Dark itself.
+
+
+PART 1: HOW THE PORT WENT
+-------------------------
+
+What we built
+
+gojq is about 10,700 lines of Go. The Dark version is about 6,900 lines.
+
+The Dark version isn't really smaller. It has no closing braces, which
+take up 2,000 lines in Go, and its lines are longer. Counted in
+characters, the two are about the same size.
+
+It has the same pieces as gojq: a lexer, a parser, an evaluator, the
+built-in functions, and the command line.
+
+The first version took under seven hours, in one afternoon. After 22
+minutes it already passed more than half of gojq's tests. By the end of
+the day it passed 871 of 884, and that number is now 893 of 897.
+
+What went smoothly
+
+  - Dark's types made the core easy to get right. A jq value is one enum
+    with six cases, and the compiler tells you when you forget one.
+  - The standard library covered most needs: strings, lists, dictionaries,
+    big integers, regex.
+  - Once the tests ran fast (see below), changes were quick to check.
+
+What was hard
+
+  - jq produces results lazily, one at a time. Go does this with a small
+    virtual machine. Dark has no mutable state, so the port passes
+    "streams" around instead. That works, but it is the main reason the
+    port is slow.
+  - jq counts a string in codepoints. Dark counts in characters, where an
+    emoji or "\r\n" is one character. The port has to translate between
+    the two in several places.
+  - Speed, at first. The test suite took 2.5 to 5 minutes. Today it takes
+    1 second for the quick run and 12 seconds for everything.
+
+What still doesn't work
+
+Four tests fail, each for its own reason:
+
+  1. Dark normalises every string, so one Unicode space character changes
+     when it passes through.
+  2. Dark's date parser doesn't know the "%c" format (a date written out
+     with the day and month names).
+  3. gojq can tell whether two arrays are "the very same one" in memory.
+     Dark can't.
+  4. One of gojq's error messages is cut short at 512 bytes, because of
+     how Go reads its input. The port prints the whole line. This one is
+     a quirk of Go, not something missing in Dark.
+
+The port also leaves out YAML input and output, on purpose. gojq gets
+YAML from an existing Go library, and Dark has none, so it would have
+meant writing a YAML parser from scratch. The 24 gojq tests that need
+YAML were not run, so they are not in the 897.
+
+Where it lives
+
+Only on this machine, on a local branch called jq-port. It is not pushed
+and has no pull request. Some of the latest work is not committed yet.
+
+
+PART 2: DARK COMPARED WITH GO
+-----------------------------
+
+How we tested
+
+We took real bugs from gojq's history. For each one we put the bug back
+into the Go code and wrote the same bug into the Dark port. Then an AI
+agent got the bug report and was told: fix it, add a test, stop when
+nothing else is broken.
+
+Each fix was judged by tests the agent never saw. We ran 253 fixes in all,
+over 14 different bugs and 15 rounds. Between rounds we improved Dark, the
+port and the agent's instructions.
+
+Did the fixes work?
+
+Yes, every time, in both languages. 253 out of 253 passed the hidden tests
+and broke nothing else.
+
+Time
+
+At the start, Dark was far behind:
+
+    First trial        Go          Dark
+    Small bug          1.0 min     9.3 min
+    Performance bug    5.4 min     18.7 min
+
+By the end, on the latest run of each of the 14 bugs:
+
+                                   Go          Dark
+    All 14 bugs, added up          10.7 min    13.3 min
+    Without the one outlier        8.8 min     9.7 min
+
+So Dark is now about 25% slower overall, or 10% if you leave out one bug.
+
+Bug by bug: on 9 of the 14, Dark was level with Go or faster. On 4, it was
+a few tenths of a minute behind. One is the outlier: a performance bug
+where Dark took 3.6 minutes and Go 1.9.
+
+What closed the gap:
+
+  - A newer version of Dark ran the port 2 to 3 times faster.
+  - The port's tests now run in one process. That took the test run from
+    11 seconds to 1.
+  - A shorter guide for the agent.
+  - Fixing slow spots in the port that agents kept tripping over.
+
+Tokens
+
+    Median tokens per fix, all 14 bugs added up
+    Go      694,000
+    Dark    781,000     (13% more)
+
+The gap ranges from nothing on the easiest bugs to 37% on the hardest.
+
+Why Dark uses more: agents write about the same amount in both languages,
+but they read twice as much in Dark. Three reasons:
+
+  - The port's lines are about twice as long as Go's. Part of that is how
+    the port is written. Part is Dark: every call is spelled out in full,
+    like Stdlib.List.map.
+  - Most Dark agents read Dark's language guide first. Go agents read
+    nothing, because the model already knows Go.
+  - The port's own instructions are longer, mostly a list of Dark traps.
+
+Cost
+
+We didn't measure money directly. Cost follows tokens, so at the same
+price per token a fix in Dark costs about 13% more than in Go.
+
+Speed of the program itself
+
+This is where Go is far ahead. On a 358 KB file of 2,000 records:
+
+                               gojq        jq-dark
+    Start up                   1 ms        27 ms
+    Read and parse the file    5 ms        345 ms
+    One filter pass            0.35 ms     18 ms
+    A typical query, total     5-10 ms     370-550 ms
+
+Most of the time goes into parsing the input. How much of this is Dark and
+how much is the port?
+
+  - Running a query: mostly the port. The same filter written directly in
+    Dark takes 0.63 ms, close to gojq. The port's stream machinery is the
+    cost. A first round of fixes made it four times faster.
+  - Parsing: mostly Dark. Reading text one character at a time costs a
+    function call per character, and Dark's calls are about as fast as
+    Python's, not Go's.
+
+What to keep in mind
+
+  - This is one program, one AI model, and a port we wrote ourselves.
+  - The bugs were small to medium: none needed more than about 60 lines.
+    We did not test large features or big refactors.
+  - Each bug was run three times per language. That is a small sample.
+  - On two of the harder bugs, the Dark copy of the bug was easier to spot
+    than the Go one, because of how we wrote it in.
+
+
+PART 3: PROBLEMS WE FOUND IN DARK
+---------------------------------
+
+The port turned out to be a good way to find problems in Dark. Most came
+up in the first days of porting; the later bug-fixing rounds found few.
+
+Fixed and merged
+
+  - Deep recursion slowed down the deeper it went.
+  - A value that failed to load left a broken row behind, and every later
+    start tried it again. Now the row is removed and the message says
+    what was and wasn't saved.          (#7035)
+  - The formatter wrote tiny numbers out in full: 5e-324 became 324
+    digits.                             (#7036)
+  - Reloading packages accepted the same name declared twice.   (#7037)
+  - The build tried to lint files that had been deleted.        (#7039)
+  - A character made from a codepoint wasn't normalised the way every
+    string is.                          (#7040)
+  - An empty regex pattern failed on text containing an emoji.  (#7041)
+  - "Enum has no case named 'Bool'" now names the enum and suggests the
+    case you probably meant.
+
+Proposed, waiting for review
+
+  - Colour codes were lost when output went to a pipe. Adds a way to
+    print text exactly as written.      (#7044)
+  - A regex match reports its position in characters, which can be wider
+    than the match. Adds the position in codepoints too.        (#7045)
+  - An old permissions file was silently ignored. Adds a warning and a
+    command to upgrade it.              (#7038)
+  - A program could capture its own output, but only with stdout and
+    stderr mixed together. Adds a way to get them separately.
+    (branch capture-output-streams)
+
+Raised as a question, not a fix
+
+  - String.fromList costs a function call per character. As a builtin it
+    is 10 to 15 times faster and uses a quarter of the memory. Dark wants
+    fewer builtins, so this is an issue with the numbers, not a pull
+    request.
+
+Not fixed, worth knowing
+
+  - Dark's own JSON parser is slow: 770 ms on the 358 KB file, about 150
+    times slower than Go's.
+  - Every string is normalised, so text can't always pass through a Dark
+    program unchanged.
+  - The date parser reads numbers only: no day or month names ("%c").
+  - There is no time zone database.
+  - The command line has no option to choose which store to use.
+  - Tracing has to be switched off to get good speed.
+
+Things we thought were bugs and weren't
+
+Three times we reported a Dark bug that turned out to be intended
+behaviour or already handled. The lesson we took: reproduce it on the main
+branch, and look for a test that pins the behaviour, before calling
+something a bug.
+
+What Dark does well
+
+Worth saying, since most of this section is problems:
+
+  - Its error messages are good. Out of 33 agent runs we checked, 27 hit
+    no Dark error at all. Of the 7 errors in the other 6, five told the
+    agent exactly what to write instead.
+  - Where Go quietly returned a wrong date for an impossible number, Dark
+    refused to convert it and stopped.
+
+
+WHERE THINGS STAND
+------------------
+
+  - The port works, lives locally, and has some uncommitted work.
+  - Small bug fixes are at parity with Go. More rounds of the same kind
+    won't tell us anything new.
+  - The open questions are speed (a faster way to parse text) and whether
+    the result holds for bigger tasks than a 60-line fix.
+
+
+WHERE TO FIND THE DETAILS
+-------------------------
+
+  Every round's numbers     /home/dark/jq-experiment/results.md
+  How the test was set up   /home/dark/jq-experiment/README.md
+  The port                  /home/dark/app/jq-dark/
+  Online report             https://claude.ai/artifact/NUR2RhAeKHvydyBztCR33z

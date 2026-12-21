@@ -1,0 +1,106 @@
+The goal is to port an established open-source project to Darklang and see how
+coding agents handle real issues in the port. We chose gojq, a Go implementation
+of jq, because its tests and issue history give us a way to compare the two
+versions.
+
+The Dark port passed 880 of the 884 CLI tests it could run. Across both
+languages, all 253 agent runs produced fixes that passed our checks. In the
+final two rounds, agents took an average of 42 seconds per fix in Dark and
+40 seconds in Go. Dark runs used 11% more tokens and would cost about 14% more
+at standard API rates.
+
+How the port went
+-----------------
+
+We reused the filters gojq already implements in jq and wrote the parser and
+evaluator in Dark. One thing the evaluator had to handle was a query that
+prints a result, reads another JSON value from standard input, then keeps
+going. The Dark evaluator pauses when it needs input and asks the CLI to read
+the next value.
+
+Early on, 553 of 825 CLI tests passed. By November 25, that was 880 of 884,
+with 24 YAML cases skipped. The four failures involved Go’s shared array
+slices, a locale-specific date format, a JSON error tied to gojq’s input
+buffer, and a Unicode character that Dark normalizes to a different code point.
+
+How we compared Go and Dark
+---------------------------
+
+We gave agents using the same model separate checkouts and asked them to fix
+an issue and add a regression test. Two bugs were already present in both
+versions. For the rest, we took bugs gojq had fixed, recreated them in both
+versions, and removed the tests that would give them away. After each run, we
+checked the fix against tests the agent hadn’t seen and looked for regressions
+relative to each version’s baseline. Over 15 rounds, we tried 14 issues.
+
+We used the first five issues to figure out where Dark was losing time. Once
+the edit-and-test loop was faster, we tried five fresh issues with the setup
+frozen, then four harder ones covering evaluator control flow, command-line
+flags, date handling, and a feature in shared jq code.
+
+What changed across the rounds
+------------------------------
+
+Averages per fix attempt. Cost is estimated from recorded Claude Fable 5.2
+usage at standard API rates, including cache reads and writes. Wall time
+includes the tests agents ran before handing back the fix.
+
+Round                     Go time  Dark time  Go tokens  Dark tokens  Go cost  Dark cost
+------------------------  -------  ---------  ---------  -----------  -------  ---------
+7   Original five            65 s      179 s      51.8k        61.0k    $0.59      $0.75
+12  Same five, faster loop   57 s       98 s      51.3k        59.3k    $0.58      $0.72
+14  Five fresh issues        41 s       43 s      47.4k        52.5k    $0.47      $0.54
+15  Four harder issues       38 s       42 s      50.1k        55.5k    $0.54      $0.61
+
+- Test turnaround mattered. In the pilot, a fix for large integer and float
+  comparisons took 9.3 minutes in Dark and 1 minute in Go. Much of the extra
+  time went to tests. We switched to the ahead-of-time compiled executable,
+  batched tests in one process, and reloaded only the modules that changed.
+  The quick suite reached one to three seconds. By round 12, the median time
+  for that fix was 48 seconds in both versions.
+- The regex performance bug still took longer. The port rebuilt a list of the
+  whole string every time it sliced it. Using String.slice when the offsets
+  agreed brought one run with 3,200 matches from 32 seconds to one. The median
+  time to fix the issue fell from 5.4 to 3.6 minutes in a Dark-only rerun. Go’s
+  median in the preceding round was 1.9 minutes.
+- Dark agents read more. In rounds 12 and 14, they read about 12,000 characters
+  of source per run, compared with 4,700 in Go, plus about 5,200 characters of
+  Dark language documentation. Much of the estimated cost difference in the
+  last two rounds came from writing more prompt tokens to the cache.
+
+What the experiment turned up in Darklang
+-----------------------------------------
+
+- Editing and reloading. A failed top-level value could leave an incomplete
+  entry in the store, so every launch took a lock and retried it. Full reloads
+  could silently accept duplicate declarations. The formatter expanded tiny
+  floats like 5e-324 into hundreds of digits. All three got fixes.
+- Runtime and standard library. The port drove fixes for slow deep recursion
+  and additions to math and date parsing. We added printAsWritten to preserve
+  color escapes in pipes, exact code-point offsets for regex matches, and a
+  way to capture stdout and stderr separately when batching CLI tests.
+- Performance work still open. On a file with 2,000 JSON records, changes to
+  the port cut a filter pass from 70 ms to 18 ms. gojq took 0.35 ms. Parsing
+  still took 345 ms in the port and 5 ms in gojq. We also measured a native
+  String.fromList prototype at 43 µs for a 2,000-character string, compared
+  with 645 µs for the existing implementation. It remains a prototype.
+
+How far the results go
+----------------------
+
+Once the feedback loop was faster, agents handled the final nine issues in
+about the same time on average in the two versions. Those issues were small
+enough that every run in the last two rounds finished within 2.4 minutes. Two
+of the harder Dark bugs were easier to spot because we left clues when we
+reintroduced them. This experiment covers one project and one model. It leaves
+open how they compare on changes that span the parser and evaluator.
+
+Experiment records
+------------------
+
+On the experiment machine, /home/dark/jq-experiment/README.md describes the
+protocol and issue sets. results.md in the same directory has the results
+for every round, and tasks/ has the issue text, held-out tests, and bug patches.
+In the Darklang checkout, jq-dark/README.md has the port notes, and
+rundir/pr-descriptions/ has the individual Dark fixes.
+API pricing — https://platform.claude.com/docs/en/about-claude/pricing?v=20261011
