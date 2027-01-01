@@ -215,12 +215,15 @@ type Change =
   /// An edited item, marked `~`.
   | Edited
 
+  /// A removed item, marked `-`.
+  | Removed
+
   | Unchanged
 
 
 /// Draft changes take priority over committed branch changes in a module's subtree.
 type Freshness =
-  /// Added or edited in the current draft.
+  /// Added, edited or removed in the current draft.
   | Uncommitted
 
   /// Committed on this branch but missing from its parent.

@@ -414,9 +414,8 @@ let reviewCommit(state: State, typed: String, line: String): Step =
   | names ->
     let changed =
       names
-      |> List.map(fun((name, _)) ->
-        let mark = if List.contains(fresh.added, name) then "+ " else "~ "
-        "    " + Cli.UI.Colors.colorize(Cli.UI.Colors.purple, mark) + name)
+      |> List.map(fun((name, kind)) ->
+        "    " + treeChangeMark(draftChange(fresh, name, kind)) + " " + name)
 
     let logged =
       promptLogged(

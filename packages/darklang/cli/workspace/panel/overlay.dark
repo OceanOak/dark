@@ -66,7 +66,7 @@ let keysLines(): List<String> =
     row("^t", "a fn's traces: ↑↓ choose, ⏎ details, v view in code; else the last trace")
     row("t r p x", "on a trace: add or open a test, resume, pin/unpin or delete")
     row("tab s v c d", "on a secret: set, reveal, copy, drop the older value")
-    row("t", "with the panel focused, run dedicated tests, a test or a module")
+    row("t", "with the panel focused, run the tests shown on the first test button")
     row("T", "run all affected tests for the focused item")
     row("^x", "edit the item in front")
     ""

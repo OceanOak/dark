@@ -132,7 +132,7 @@ let pageAction(name: String): Reference =
   Reference { modules = [], name = name, kind = "action" }
 
 
-/// Keep the labels and drop the shortcuts when the full buttons won't fit.
+/// Drop shortcuts first. On narrow item pages keep both test actions clickable.
 let pageButtons(buttons: List<PageButton>, width: Int64): PanelLine =
   let chip(button: PageButton, hint: String): (String * Option<String>) =
     let colors = if Option.isNone(button.action) then unavailableColors else button.colors
@@ -145,8 +145,33 @@ let pageButtons(buttons: List<PageButton>, width: Int64): PanelLine =
     if Cli.Tui.Text.styledWidth(full) <= width then
       (labelled, full, 2)
     else
-      let short = List.map(buttons, fun b -> chip(b, ""))
-      (short, String.join(List.map(short, Tuple2.first), " "), 1)
+      let short(label: PageButton -> String): (List<(String * Option<String>)> * String * Int64) =
+        let row = List.map(buttons, fun b -> chip({ b with label = label(b) }, ""))
+        (row, String.join(List.map(row, Tuple2.first), " "), 1)
+
+      let (row, text, gap) = short(fun b -> b.label)
+      if
+        Cli.Tui.Text.styledWidth(text) <= width
+        || !List.any(buttons, fun b -> b.action == Some("tests"))
+      then
+        (row, text, gap)
+      else
+        let (compact, text, gap) =
+          short(fun b -> String.stripPrefix(b.label, "run ") |> Option.withDefault(b.label))
+
+        if Cli.Tui.Text.styledWidth(text) <= width then
+          (compact, text, gap)
+        else
+          let (keys, text, gap) = short(fun b ->
+            match b.action with
+            | Some("tests") -> String.replaceAll(b.label, "run tests", b.key)
+            | Some("all tests") -> String.replaceAll(b.label, "run all", b.key)
+            | _ -> b.key)
+
+          if Cli.Tui.Text.styledWidth(text) <= width then
+            (keys, text, gap)
+          else
+            short(fun b -> b.key)
 
   let pad = if text == "" then 0 else max(0, width - Cli.Tui.Text.styledWidth(text))
   let (links, _) = List.fold(chips, ([], pad), fun((links, start), (label, action)) ->
@@ -167,7 +192,8 @@ let itemButtons(
   ref: Reference,
   runs: List<Tracing.Trace>,
   valuesUp: Bool,
-  outcome: TestsOutcome)
+  specific: ItemTestSummary,
+  all: ItemTestSummary)
   : List<PageButton> =
   let trace =
     if ref.kind != "fn" then
@@ -179,25 +205,27 @@ let itemButtons(
             colors = if valuesUp then traceActiveColors else traceColors
             action = if List.isEmpty(runs) then None else Some("trace") } ]
 
-  let tests =
-    let button(suffix: String, colors: ButtonColors): List<PageButton> =
-      let label =
-        if ref.kind == "test" then
-          "run test"
-        else if ref.kind == "fn" then
-          "dedicated"
-        else
-          "tests"
+  let button(label: String, key: String, action: String, summary: ItemTestSummary): PageButton =
+    let (suffix, colors) =
+      match testsOutcomeOf(summary) with
+      | AllPassed -> (" ✓", testsPassedColors)
+      | SomeFailed(n) -> (" ✗ " + display(n), testsFailedColors)
+      | NotRun | NoTests -> ("", testsColors)
 
-      [ PageButton { label = label + suffix, key = "t", colors = colors, action = Some("tests") } ]
+    PageButton { label = label + suffix, key = key, colors = colors, action = Some(action) }
 
-    match outcome with
-    | NoTests -> []
-    | AllPassed -> button(" ✓", testsPassedColors)
-    | SomeFailed(n) -> button(" ✗ " + display(n), testsFailedColors)
-    | NotRun -> button("", testsColors)
-
-  List.concat(trace, tests)
+  let primary = if List.isEmpty(specific.outcomes) then all else specific
+  let count = List.length(primary.outcomes)
+  let total = List.length(all.outcomes)
+  if count == 0 then
+    trace
+  else
+    let label = if ref.kind == "test" then "run test" else $"run tests ({count})"
+    let buttons = List.append(trace, button(label, "t", "tests", primary))
+    if total > count then
+      List.append(buttons, button($"run all ({total})", "T", "all tests", all))
+    else
+      buttons
 
 
 /// Assemble the item page with the draft diff above the definition and related items below.
@@ -316,15 +344,8 @@ let showItem(state: State, ref: Reference): State =
   let width = if beside then cols - leftCols - 3 else cols
   let page = itemPageFor(state, ref, values, width)
   let parts = itemSections(page, item, Some(expanded))
-  let primary = itemButtons(ref, runs, Option.isSome(shown), parts.testsOutcome)
   let buttons =
-    if parts.hasOtherTests then
-      List.append(
-        primary,
-        PageButton
-          { label = "run all", key = "T", colors = testsColors, action = Some("all tests") })
-    else
-      primary
+    itemButtons(ref, runs, Option.isSome(shown), parts.testSummary, parts.allTestsSummary)
 
   let keys =
     if beside then

@@ -128,7 +128,7 @@ let pageTestsRun(state: State, scope: TestScope): State =
         | "module" -> "no tests in " + ref.name
         | "test" -> "test is no longer available"
         | _ when scope == TestScope.AllAffected -> "no affected tests for " + ref.name
-        | _ -> "no dedicated tests found for " + ref.name
+        | _ -> "no tests found for " + ref.name
 
       { state with messageKind = MessageKind.Refused, message = message }
     | selected -> testsStarted(state, TestsFor.ItemPageTests(ref), selected)

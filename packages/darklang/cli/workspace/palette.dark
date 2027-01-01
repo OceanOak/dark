@@ -128,12 +128,7 @@ let paletteRows(state: State): List<PaletteRow> =
         "the fn in front's traces, newest first; ⏎ opens one",
         paletteCtrl(Cli.Stdin.Key.Key.T))
 
-      row(
-        "run its tests",
-        "t",
-        "run dedicated tests, this test or the open module’s tests",
-        PaletteDo.RunPageTests)
-
+      row("run its tests", "t", "run tests for the open item or module", PaletteDo.RunPageTests)
       row(
         "edit the item in front",
         "^x",

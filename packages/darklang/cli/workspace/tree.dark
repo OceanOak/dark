@@ -1,5 +1,5 @@
 /// The package tree beside the workspace's prompt. Expand modules to browse their contents; draft
-/// changes are listed first, marked as added or edited.
+/// changes are listed first, marked as added, edited or removed.
 ///
 /// Part of `Darklang.Cli.Workspace`.
 module Darklang.Cli.Workspace
@@ -33,7 +33,7 @@ let freshNames(branchId: Uuid): FreshNames =
 
   let bases = SCM.Branches.baseRecords(branchId)
   // After a switch, the workspace branch can differ from the process's startup branch.
-  let draft = SCM.PackageOps.draftBindingsFor(branchId)
+  let draft = SCM.PackageOps.draftNameRowsFor(branchId) |> SCM.PackageOps.draftEntriesFromOpRows
   // An item stays new across repeated draft saves until a commit binds its name.
   let committed =
     SCM.PackageOps.committedBindingsOn(
@@ -42,19 +42,48 @@ let freshNames(branchId: Uuid): FreshNames =
     |> List.map(fun b -> dotted(b.owner, b.modules, b.name))
 
   let items =
-    draft |> List.map(fun b -> (dotted(b.owner, b.modules, b.name), Changes.kindWord(b.itemType)))
+    draft
+    |> List.map(fun entry ->
+      let kind =
+        match entry.binding with
+        | Some(b) -> Changes.kindWord(b.itemType)
+        | None -> "removed"
 
-  let draftNames = List.map(items, Tuple2.first)
+      (dotted(entry.owner, entry.modules, entry.name), kind))
+
+  let added =
+    items
+    |> List.filterMap(fun((name, kind)) ->
+      if kind == "removed" || List.contains(committed, name) then None else Some(name))
+
   FreshNames
     { uncommitted = items
       onThisBranch = bases |> List.map(fun b -> dotted(b.owner, b.modules, b.name))
       added =
         List.concat(
-          draftNames |> List.filter(fun n -> Bool.not(List.contains(committed, n))),
+          added,
           // A name without a base binding is new on this branch.
           bases
           |> List.filter(fun b -> b.baseHash == "")
           |> List.map(fun b -> dotted(b.owner, b.modules, b.name))) }
+
+
+/// Classify a draft entry before looking up its mark in the review palette.
+let draftChange(fresh: FreshNames, name: String, kind: String): Change =
+  if kind == "removed" then
+    Change.Removed
+  else if List.contains(fresh.added, name) then
+    Change.Added
+  else
+    Change.Edited
+
+
+let treeChangeMark(change: Change): String =
+  match change with
+  | Added -> reviewChangeMark("new")
+  | Edited -> reviewChangeMark("edited")
+  | Removed -> reviewChangeMark("removed")
+  | Unchanged -> ""
 
 
 /// Change category for <param path> or its descendants.
@@ -143,10 +172,8 @@ let treeRebuilt(state: State): State =
           let path = String.split(item.name, ".")
           let freshness = freshnessOf(fresh, path)
           let change =
-            if List.contains(fresh.added, item.name) then
-              Change.Added
-            else if freshness == Freshness.Uncommitted then
-              Change.Edited
+            if freshness == Freshness.Uncommitted then
+              draftChange(fresh, item.name, item.kind)
             else
               Change.Unchanged
 
@@ -315,7 +342,7 @@ let uncommittedRows(fresh: FreshNames, folded: List<List<String>>): List<TreeRow
             depth = 0
             expanded = false
             freshness = Freshness.Uncommitted
-            change = if List.contains(fresh.added, name) then Change.Added else Change.Edited })
+            change = draftChange(fresh, name, kind) })
 
     List.flatten(
       [ [ heading("uncommitted · " + display(List.length(names))) ]
@@ -536,47 +563,34 @@ let treeLine(row: TreeRow, selected: Option<Cli.UI.Focus>): String =
   else
     let indent = treeIndent(row)
     // Keep the change marks at every depth in Uncommitted.
-    let uncommitted = row.freshness == Freshness.Uncommitted
-    let inChanges = (row.inDraftList || row.depth == 0) && Bool.not(row.isModule)
-    let change = if inChanges then row.change else Change.Unchanged
-    // The symbols distinguish the two changes, so both use the same color.
-    let markStyle =
-      match change with
-      | Added | Edited -> Cli.UI.Colors.purple
-      | Unchanged -> ""
+    let change = if row.inDraftList || row.depth == 0 then row.change else Change.Unchanged
 
-    let markPlain =
-      match change with
-      | Added -> "+ "
-      | Edited -> "~ "
-      | Unchanged -> "  "
-
-    // Bright for the draft; dim for what the branch has already committed.
     let mark =
-      if markStyle == "" then
-        markPlain
-      else if uncommitted then
-        Cli.UI.Colors.colorize(Cli.UI.Colors.bold + markStyle, markPlain)
+      if change == Change.Unchanged then
+        if hasTreeSymbol(row.kind) then "" else "  "
       else
-        Cli.UI.Colors.dimText(markPlain)
+        let weight =
+          if row.freshness == Freshness.Uncommitted then
+            Cli.UI.Colors.bold
+          else
+            Cli.UI.Colors.dim
 
-    // Use the plain symbol on the selected row so it inherits the cursor colour.
+        weight + treeChangeMark(change) + " "
+
+    // Removed names have no live item kind. Keep their names aligned with the other rows.
     let (symbolPlain, symbol) =
-      if hasTreeSymbol(row.kind) then
+      if change == Change.Removed then
+        ("  ", "  ")
+      else if hasTreeSymbol(row.kind) then
         (changeIcon(row.kind) + " ", itemKindGlyph(row.kind) + " ")
       else
         ("", "")
 
-    // If there's no change marker, use its column for the symbol.
-    let (leadPlain, lead) =
-      if change == Change.Unchanged && symbol != "" then
-        (symbolPlain, symbol)
-      else
-        (markPlain + symbolPlain, mark + symbol)
-
     match selected with
-    | Some(focus) -> selectionBar(indent + leadPlain + row.name, "", focus)
-    | None -> "  " + indent + lead + row.name
+    | Some(focus) ->
+      let name = Cli.UI.Colors.colorize(selectionColor(focus), symbolPlain + row.name)
+      selectionBar(indent, mark + name, focus)
+    | None -> "  " + indent + mark + symbol + row.name
 
 
 /// Compute tree and prompt regions for both drawing and mouse input.

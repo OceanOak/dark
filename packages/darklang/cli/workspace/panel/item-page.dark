@@ -578,7 +578,8 @@ let itemTestResults(
 let otherTestRows(
   page: ItemPage,
   label: String,
-  tests: List<Deps.ItemMatch>,
+  tests: List<Reference>,
+  outcomes: List<Option<Packages.Test.Summary>>,
   expanded: Option<List<String>>)
   : List<PanelLine> =
   match tests, expanded with
@@ -591,13 +592,7 @@ let otherTestRows(
     let toggle =
       panelLabel("", sectionHeading(title) + Cli.UI.Colors.dimText("  x"), "", pageAction(action))
 
-    let rows =
-      if open then
-        let (targets, outcomes) = itemTestResults(page.branchId, tests)
-        itemTestLinks(targets, outcomes, page.modules)
-      else
-        []
-
+    let rows = if open then itemTestLinks(tests, outcomes, page.modules) else []
     List.concat(panelLines([ "" ]), List.prepend(rows, toggle))
 
 
@@ -616,10 +611,11 @@ type ItemSections =
 
     tests: List<PanelLine>
 
-    hasOtherTests: Bool
+    /// The tests specific to the item, if any.
+    testSummary: ItemTestSummary
 
-    /// Latest result summary for the tests that `t` runs.
-    testsOutcome: TestsOutcome }
+    /// All tests the page can run, including the expandable section.
+    allTestsSummary: ItemTestSummary }
 
 
 /// Pass the tab's expanded sections, or None for a static inspection in a commit.
@@ -627,14 +623,16 @@ let itemSections(page: ItemPage, item: BodyItem, expanded: Option<List<String>>)
   let results = Packages.Query.searchExactMatch(page.branchId, page.modules, item.name)
   let dependents = itemDependents(page.branchId, item.kind, results)
   let (tests, other) = itemTests(page.branchId, item.kind, results, dependents)
-  let (targets, outcomes) = itemTestResults(page.branchId, tests)
-  let summary = itemTestSummary(outcomes)
   let rest =
     if Option.isSome(expanded) then
       otherItemTests(page.branchId, tests, other)
     else
       []
 
+  // Read both buttons' results together, even while the other tests are collapsed.
+  let count = List.length(tests)
+  let (targets, outcomes) = itemTestResults(page.branchId, List.concat(tests, rest))
+  let summary = itemTestSummary(List.take(outcomes, count))
   ItemSections
     { meta = itemMeta(page.branchId, item, results)
       title = itemTitle(page.branchId, page.modules, item, results)
@@ -645,26 +643,28 @@ let itemSections(page: ItemPage, item: BodyItem, expanded: Option<List<String>>)
         if item.kind == "test" then
           []
         else
-          let (title, label) =
+          let title = if item.kind == "fn" then "tests for " + item.name else "tests"
+          let label =
             match other with
-            | AffectedBy(_) ->
-              (
-                "dedicated tests",
-                if List.isEmpty(tests) then "affected tests" else "other affected tests")
-            | InSuite(_) ->
-              let title = if item.kind == "fn" then "tests for " + item.name else "tests"
-              (title, "other tests using " + item.name)
+            | AffectedBy(_) -> if count == 0 then "affected tests" else "other affected tests"
+            | InSuite(_) -> "other tests using " + item.name
 
           let primary =
-            if List.isEmpty(tests) && Option.isSome(expanded) then
-              panelLines(
-                [ sectionHeading(title), Cli.UI.Colors.dimText("  (no dedicated tests found)") ])
+            if List.isEmpty(targets) && Option.isSome(expanded) then
+              panelLines([ sectionHeading(title), Cli.UI.Colors.dimText("  (no tests found)") ])
             else
-              itemTestRows(title, targets, summary, page.modules)
+              itemTestRows(title, List.take(targets, count), summary, page.modules)
 
-          List.concat(primary, otherTestRows(page, label, rest, expanded))
-      hasOtherTests = !List.isEmpty(rest)
-      testsOutcome = testsOutcomeOf(summary) }
+          List.concat(
+            primary,
+            otherTestRows(
+              page,
+              label,
+              List.drop(targets, count),
+              List.drop(outcomes, count),
+              expanded))
+      testSummary = summary
+      allTestsSummary = if List.isEmpty(rest) then summary else itemTestSummary(outcomes) }
 
 
 /// Build the inspection view. Only function pages include a test list here.

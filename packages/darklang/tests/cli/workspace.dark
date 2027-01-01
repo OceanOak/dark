@@ -5370,33 +5370,63 @@ test workspaceItemPageButtons =
 
   let buttons(
     ref: Cli.Workspace.Reference,
-    outcome: Cli.Workspace.TestsOutcome)
+    specific: Cli.Workspace.ItemTestSummary,
+    all: Cli.Workspace.ItemTestSummary,
+    width: Int64)
     : Cli.Workspace.PanelLine =
     Cli.Workspace.pageButtons(
-      Cli.Workspace.itemButtons(ref, [], false, outcome),
-      30)
+      Cli.Workspace.itemButtons(ref, [], false, specific, all),
+      width)
 
-  let noRuns = buttons(fn, Cli.Workspace.TestsOutcome.NotRun)
-  let forType =
-    buttons({ fn with kind = "type" }, Cli.Workspace.TestsOutcome.NoTests)
+  let empty = Cli.Workspace.itemTestSummary([])
+  let pending = Cli.Workspace.itemTestSummary([ None, None, None ])
+  let passed = Some(Cli.Packages.Test.Summary.Passed)
+  let failed = Some(Cli.Packages.Test.Summary.Failed([ "oops" ]))
+  let three = Cli.Workspace.itemTestSummary([ passed, passed, passed ])
 
-  let failing =
-    buttons({ fn with kind = "type" }, Cli.Workspace.TestsOutcome.SomeFailed(2))
+  let twelve =
+    Cli.Workspace.itemTestSummary(
+      List.concat(three.outcomes, List.repeat(9, None)))
 
+  let mixed = Cli.Workspace.itemTestSummary([ failed, passed, failed ])
+  let noRuns = buttons(fn, pending, pending, 34)
+  let forType = buttons({ fn with kind = "type" }, empty, empty, 34)
+  let failing = buttons({ fn with kind = "type" }, mixed, mixed, 34)
+  let both = buttons(fn, three, twelve, 56)
+  let narrow = buttons(fn, three, twelve, 30)
   Test.all(
     // Align the buttons to the right edge of the page.
-    [ plain(noRuns) |> Test.equal("   traces  ^t    dedicated  t ")
+    [ plain(noRuns) |> Test.equal("   traces  ^t    run tests (3)  t ")
 
       // Without recorded runs, only the tests button is active.
-      clicks(noRuns) |> Test.equal([ (16, 30, "tests") ])
+      clicks(noRuns) |> Test.equal([ (16, 34, "tests") ])
+
+      // When there are only affected tests the same single button runs them all.
+      plain(buttons(fn, empty, pending, 34)) |> Test.equal(plain(noRuns))
+
+      plain(both)
+      |> Test.equal("    traces  ^t    run tests (3) ✓  t    run all (12)  T ")
+
+      clicks(both) |> Test.equal([ (17, 37, "tests"), (39, 56, "all tests") ])
+
+      String.length(plain(narrow)) |> Test.equal(30)
+
+      String.contains(plain(narrow), "t (3) ✓") |> Test.equal(true)
+
+      String.contains(plain(narrow), "T (12)") |> Test.equal(true)
+
+      List.length(narrow.links) |> Test.equal(2)
 
       // Types without tests have no buttons.
       plain(forType) |> Test.equal("")
+
       clicks(forType) |> Test.equal([])
 
       // Show the failure count on a red button.
-      plain(failing) |> Test.equal("                 tests ✗ 2  t ")
+      plain(failing) |> Test.equal("             run tests (3) ✗ 2  t ")
+
       String.contains(failing.text, "48;5;88m") |> Test.equal(true)
+
       (Cli.Workspace.pageAction("tests")).kind |> Test.equal("action") ])
 
 
@@ -5427,7 +5457,7 @@ test workspaceTestKeyRequiresPanelFocus =
       (pressT(page)).prompt.field.text |> Test.equal("t")
 
       (pressT(panel)).message
-      |> Test.equal("no dedicated tests found for maxPowerBits") ])
+      |> Test.equal("no tests found for maxPowerBits") ])
 
 
 // Ctrl+T on a function with no runs says so instead of opening an empty list.
@@ -6628,7 +6658,8 @@ test itemAndReviewAgreeOnDedicatedTests = Instance.withProcess(fun i ->
   let source =
     String.join(
       [ "module Groups ="
-        "  let discount(n: Int64): Int64 = n + 20"
+        "  let bonus(): Int64 = 20"
+        "  let discount(n: Int64): Int64 = n + bonus()"
         "let total(n: Int64): Int64 = n - Groups.discount(n)"
         "module Tests ="
         "  let sample(n: Int64): Int64 = n + 1"
@@ -6694,6 +6725,12 @@ let shopTestGroups(_u: Unit): Test.Result =
     [ direct |> Test.equal([ saving, twice ])
 
       affected |> Test.equal([ both, receipt, saving, twice ])
+
+      // The bonus is only tested through discount. The lone t button runs all four.
+      Cli.Workspace.pageTests(branch, { ref with name = "bonus" }, dedicated)
+      |> List.map(Cli.Packages.Test.fullPath)
+      |> List.sort
+      |> Test.equal(affected)
 
       review(dedicated) |> Test.equal(direct)
 
@@ -6878,7 +6915,7 @@ test itemTestShortcutOnlyOnPinnedButton =
         List.any(buttons, fun footer ->
           String.contains(
             Cli.Tui.Text.stripSgr((Cli.Workspace.footerLine(footer, 80)).text),
-            "dedicated  t"))
+            "run tests (1)  t"))
         |> Test.equal(true)
 
         List.any(page.lines, fun line -> String.contains(line.text, "^y"))
@@ -7553,6 +7590,53 @@ test workspacePaintsItsBackground =
       List.any(rows, fun row ->
         String.contains(row, Cli.Workspace.backgroundShade))
       |> Test.equal(true) ])
+
+
+test draftMarksKeepTheirColors =
+  let m = "DraftMarks"
+  let setup =
+    SCM.Tests.Authoring.authorAll(
+      m,
+      [ "let edit(): Int64 = 1", "let gone(): Int64 = 2" ])
+
+  let committed = SCM.PackageOps.commitDraft(SCM.Branch.mainBranchId, "initial")
+  let removed =
+    SCM.PackageOps.add(
+      SCM.Branch.mainBranchId,
+      [ LanguageTools.ProgramTypes.PackageOp.Unbind(
+          LanguageTools.ProgramTypes.PackageLocation.Fn(
+            SCM.Tests.Authoring.loc(m, "gone")),
+          None) ])
+
+  let saved =
+    SCM.Tests.Authoring.authorAll(
+      m,
+      [ "let edit(): Int64 = 3", "let added(): Int64 = 4" ])
+
+  let rows =
+    Cli.Workspace.uncommittedRows(
+      Cli.Workspace.freshNames(SCM.Branch.mainBranchId),
+      [])
+
+  let check(name: String, color: String, mark: String): Test.Result =
+    match List.findFirst(rows, fun row -> row.name == name) with
+    | None -> Test.fail("Missing draft row for " + name)
+    | Some(row) ->
+      [ None, Some(Cli.UI.Focus.Focused), Some(Cli.UI.Focus.Unfocused) ]
+      |> List.map(fun focus ->
+        String.contains(Cli.Workspace.treeLine(row, focus), color + mark)
+        |> Test.equal(true))
+      |> Test.all
+
+  Test.all(
+    [ SCM.Tests.Authoring.ok(setup)
+      SCM.Tests.Authoring.ok(committed)
+      SCM.Tests.Authoring.ok(removed)
+      SCM.Tests.Authoring.ok(saved)
+      (workspaceState()).scmStatus.changed |> Test.equal(3)
+      check("added", Cli.UI.Colors.changeNew, "+")
+      check("edit", Cli.UI.Colors.changeEdited, "~")
+      check("gone", Cli.UI.Colors.pink, "-") ])
 
 
 test draftRowsKeepTheirKinds =

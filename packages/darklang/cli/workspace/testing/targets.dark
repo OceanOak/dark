@@ -107,7 +107,7 @@ type OtherItemTests =
   | AffectedBy(LanguageTools.ProgramTypes.ItemLocation)
 
 
-/// Return the tests that `t` runs and how to find the rest.
+/// Return the tests specific to the item and how to find the rest.
 let itemTests(
   branchId: Uuid,
   kind: String,
@@ -189,9 +189,14 @@ let pageTests(branchId: Uuid, ref: Reference, scope: TestScope): List<Packages.T
     let results = Packages.Query.searchExactMatch(branchId, ref.modules, ref.name)
     let dependents = itemDependents(branchId, ref.kind, results)
     let (tests, other) = itemTests(branchId, ref.kind, results, dependents)
-    testsInScope(ref.kind, scope, tests, fun () ->
-      List.concat(tests, otherItemTests(branchId, tests, other)))
-    |> Packages.Test.loadMatches
+    // When there is only one group on the page, its shortcut is always t.
+    let selected =
+      if scope == TestScope.AllAffected || List.isEmpty(tests) then
+        List.concat(tests, otherItemTests(branchId, tests, other))
+      else
+        tests
+
+    Packages.Test.loadMatches(selected)
 
 
 /// Resolve the exact test names from the review on the current branch.

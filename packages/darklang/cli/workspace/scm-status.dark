@@ -5,7 +5,7 @@ module Darklang.Cli.Workspace
 type ScmStatus =
   { branchName: String
 
-    /// Number of changed bindings, including automatic updates.
+    /// Number of changed names, including automatic updates and removals.
     changed: Int64
 
     outdatedReferences: Int64
@@ -41,7 +41,7 @@ let scmStatusFrom(branchId: Uuid, p: SCM.Draft.Picture): ScmStatus =
 
   ScmStatus
     { branchName = SCM.PackageOps.branchName(branchId)
-      changed = List.length(p.bindings)
+      changed = List.length(p.bindings) + List.length(p.removed)
       outdatedReferences = outdated
       draftConstraints = p.draftConstraints
       blockedChecks = p.blockedChecks
